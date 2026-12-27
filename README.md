@@ -1,0 +1,253 @@
+# CardioBridge
+
+Privacy-first, human-in-the-loop **12-lead ECG triage and consult handoff** for low-resource clinics — built to the requirements in [`docs/prd.md`](docs/prd.md) and aligned with the Nigeria Data Protection Act (NDPA) 2023.
+
+CardioBridge lets a facility clinician photograph or upload an ECG strip, **redact patient identifiers on-device**, run a **quality-gated triage pipeline**, verify or override every automated finding, and share a **signed-off consult PDF or expiring read-only link** with a remote cardiologist.
+
+> Clinical decision support only. CardioBridge is not an autonomous diagnostic device and every automated result requires clinician sign-off.
+
+---
+
+## Core invariants (enforced in code and tests)
+
+| # | Invariant | Where it is enforced |
+|---|-----------|----------------------|
+| 1 | **Privacy Gate** — unredacted metadata (EXIF/XMP/text/tIME), missing attestation, or an invalid/stale HMAC proof is rejected *before* any pixel decoding. | `services/inference/app/security.py`, `apps/web/src/lib/privacy-server.ts`, `apps/web/src/app/api/cases/route.ts` |
+| 2 | **Quality Gate** — strips failing blocking checks (blur, glare, grid contrast, clipping) never receive `Routine Review`; automated measurements are withheld and recapture prompts returned instead. | `services/inference/app/quality.py`, `triage.py`, `pipeline.py` |
+| 3 | **Handoff links** — links past `expires_at`, revoked, or for unsigned cases return `404`/`410` with **zero image bytes**; the guard runs before any storage read and access is touched atomically. | `apps/web/src/lib/handoff.ts`, `apps/web/src/app/handoff/[token]/route.ts`, `.../image/route.ts` |
+
+Additional guarantees:
+
+- **On-device redaction** — raw photos, PDF pages (first page rendered locally via `pdfjs-dist`), EXIF/GPS, original file names never leave the browser. A fresh `<canvas>` export re-encodes to WebP/PNG under **1.2 MB** with metadata stripped by construction.
+- **Encrypted at rest** — redacted images are stored as AES-256-GCM encrypted files behind `apps/web/src/lib/storage.ts`; a database row only stores the relative path.
+- **Immutable, de-identified audit trail** — sign-off writes per-field `override_events` (Confirm / Adjust / Reject with AI value, clinician value, and reason) plus an append-only `audit_logs` table. SQL triggers reject any `UPDATE`/`DELETE`. Audit history survives retention purges because `case_id` is intentionally not a foreign key.
+- **Expiring links** — tokens are 256-bit random, returned once, and only their SHA-256 hash is stored. Default TTL **24 h**, configurable 1–168 h, revocable immediately.
+- **Retention purge** — `db:purge` deletes expired case rows and encrypted image files while logging `case_purged` in the audit trail (default 30 days).
+
+---
+
+## Architecture
+
+```
+┌──────────────────────────── Browser (PWA) ────────────────────────────┐
+│ Next.js App Router · Canvas redaction/deskew/compression · pdfjs       │
+│  • capture / redact / attest  →  POST /api/cases (redacted PNG/WebP)   │
+│  • review workspace: confirm / adjust / reject every field, sign-off   │
+└───────────────────────────────┬───────────────────────────────────────┘
+                                │ HMAC-SHA256(secret, sha256(bytes):confirmedAt)
+                                ▼
+                 ┌──────────── Next.js server ─────────────┐
+                 │ Gateway: attestation + TTL + size checks │
+                 │ Auth (scrypt + hashed session cookies)  │
+                 │ Review API · PDF (pdf-lib) · Handoff     │
+                 │ AES-256-GCM encrypted file storage       │
+                 └───────┬──────────────────────┬──────────┘
+                         │                      │
+                         ▼                      ▼
+              ┌────────────────────┐   ┌──────────────────────┐
+              │ FastAPI inference  │   │ PostgreSQL 16 / Neon │
+              │ Privacy Gate       │   │ users, sessions,     │
+              │ Quality Gate       │   │ cases, overrides,    │
+              │ ECG measurements   │   │ handoff_links, audit │
+              │ Triage rules       │   └──────────────────────┘
+              └────────────────────┘
+```
+
+The same Next.js server also renders the public read-only handoff page (`/handoff/[token]`) as a route handler so expired/revoked links return true HTTP `410`/`404` responses.
+
+### Stack
+
+- **Web / PWA:** Next.js 16 (App Router, TypeScript), React 19, Tailwind CSS 4, `pdf-lib`, `pdfjs-dist`, `sharp`, `pg`, `lucide-react`, `vitest`
+- **Inference worker:** FastAPI (Python 3.12), NumPy, Pillow
+- **Database:** PostgreSQL 16+, plain SQL migrations compatible with Neon managed Postgres
+- **Packaging:** Docker Compose (`db` + `inference` + `web`)
+
+### Repository layout
+
+```
+apps/web/                 Next.js app (UI, API routes, public handoff, storage, PDF)
+services/inference/       FastAPI inference worker + pytest suite
+db/migrations/            SQL migrations (0001_init.sql)
+fixtures/                 Synthetic ECG fixtures (normal, AF, STEMI, quality failures, EXIF examples)
+docs/prd.md               Product requirements
+docker-compose.yml        Postgres + inference + web stack
+.env.example              Configuration template (copy to .env)
+```
+
+---
+
+## Quick start
+
+### Option A — Docker Compose (recommended)
+
+Prerequisites: Docker Engine with Compose v2.
+
+```bash
+cp .env.example .env
+# Set a 32-byte encryption key (required):
+#   openssl rand -base64 32
+#   -> STORAGE_ENCRYPTION_KEY=... in .env
+# (optional) change INFERENCE_SHARED_SECRET for shared deployments
+docker compose up --build
+```
+
+The `web` entrypoint applies migrations and seeds the demo clinician automatically when `SEED_DEMO_CLINICIAN=true` (default).
+
+- App: <http://localhost:3000>
+- Demo clinician: `doctor@cardiobridge.local` / `demo1234` (facility `PHC-LAG-001`)
+- The inference worker and Postgres are not meant to be internet-facing. Postgres is exposed on `localhost:5432` for convenience; remove the `ports` mapping in production.
+
+Run a retention purge at any time (schedule it with cron / a platform scheduler):
+
+```bash
+docker compose exec web node /app/scripts/purge-expired.mjs
+```
+
+### Option B — Local development
+
+Prerequisites: Node.js 24+, Python 3.12+, and a PostgreSQL 16 instance (Docker is fine: `docker run --name cb-pg -e POSTGRES_USER=cardiobridge -e POSTGRES_PASSWORD=cardiobridge -e POSTGRES_DB=cardiobridge -p 5432:5432 -d postgres:16-alpine`).
+
+```bash
+# 1. Configure
+cp .env.example .env            # set STORAGE_ENCRYPTION_KEY; defaults match the Postgres above
+
+# 2. Database
+npm run db:setup
+npm run db:seed
+
+# 3. Inference worker (terminal 1)
+cd services/inference
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements-dev.txt   # POSIX: .venv/bin/python
+.venv/Scripts/python -m uvicorn app.main:app --port 8000
+
+# 4. Web app (terminal 2)
+cd apps/web
+npm install
+npm run dev                      # http://localhost:3000
+```
+
+> The root `.env` is the single local configuration file. It is loaded by `apps/web/next.config.ts` and by the `db:*` scripts; real process environment variables always take precedence.
+
+### Option C — Neon managed Postgres
+
+1. Create a Neon project/database.
+2. Put the **pooled** connection string (with `sslmode=require`) in `DATABASE_URL` and the **direct** connection string in `DATABASE_URL_DIRECT` in `.env`.
+3. Set `DATABASE_SSL` to empty (auto-detect) or `true`. Leave `db:setup`/`db:seed` running with `DATABASE_URL_DIRECT`.
+4. Run `npm run db:setup && npm run db:seed` (or `node apps/web/scripts/db-setup.mjs` from the repo root after configuring env). The SQL is plain PostgreSQL and uses only `pgcrypto` for `gen_random_uuid()`.
+
+Deploy the web app to any Node host (or the provided Docker image) with the same variables. Set `NEXT_PUBLIC_APP_URL` to the public HTTPS origin so session cookies are marked `Secure`, and make sure `INFERENCE_URL` points to a reachable inference worker with the same `INFERENCE_SHARED_SECRET`.
+
+---
+
+## Configuration
+
+All variables live in `.env` (see `.env.example`):
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `DATABASE_URL` | local Postgres URL | Runtime pooled connection string (Neon pooled URL in production) |
+| `DATABASE_URL_DIRECT` | falls back to `DATABASE_URL` | Migration/seed connection (Neon direct URL) |
+| `DATABASE_SSL` | auto | `false` for local Postgres, `true`/empty to auto-enable TLS for Neon |
+| `STORAGE_DIR` | `./.data/storage` (relative to `apps/web`) | Where encrypted redacted images are stored (use `/data/storage` in Docker) |
+| `STORAGE_ENCRYPTION_KEY` | none (dev fallback only) | 32-byte AES-256-GCM key, base64 or 64-char hex — **required in production** |
+| `INFERENCE_URL` | `http://localhost:8000` | Inference worker base URL |
+| `INFERENCE_SHARED_SECRET` | dev placeholder | HMAC secret shared by web gateway and inference worker |
+| `INFERENCE_MODE` | `auto` | `auto` = real image analysis; `mock` = deterministic mock adapter for demos/TDD |
+| `INFERENCE_TIMEOUT_MS` | `12000` | Gateway timeout for inference calls (target p95 < 8 s) |
+| `SESSION_TTL_DAYS` | `7` | Clinician session lifetime |
+| `HANDOFF_TTL_HOURS` | `24` | Default handoff-link lifetime |
+| `RETENTION_DAYS` | `30` | Retention window used by `db:purge` |
+| `NEXT_PUBLIC_APP_URL` | `http://localhost:3000` | Public origin used for generated handoff URLs and cookie security |
+| `SEED_CLINICIAN_*`, `SEED_FACILITY_CODE` | demo values | Demo clinician seeded by `db:seed` |
+| `SEED_DEMO_CLINICIAN` | `false` (compose: `true`) | Whether the web container seeds the demo clinician at boot |
+
+---
+
+## Using the app
+
+1. **Sign in** at `/login` (demo credentials above).
+2. **Capture & redact** at `/capture`:
+   - Take a photo, upload JPEG/PNG/WebP/PDF, or load one of the synthetic sample strips (`Normal sinus`, `AF irregular`, `ST elevation`, `Clipped artifact`).
+   - Optionally open **Deskew, rotate & crop** to drag the four page-corner handles and/or rotate ±12°; apply framing.
+   - The top header strip and narrow footer strip are pre-blackened. Drag anywhere on the image to add more black boxes, or remove regions individually.
+   - Tick the redaction attestation. **Run quality-gated triage** burns the boxes into a fresh canvas, re-encodes WebP/PNG under 1.2 MB, and uploads the redacted image for quality-gated triage.
+3. **Review & sign off** at `/cases/[id]`:
+   - Inspect the quality audit (blocking failures show recapture prompts; warnings prevent Routine Review and add a quality caveat).
+   - For every interval choose **Confirm**, **Adjust** (value + mandatory reason), or **Reject** (mandatory reason → "Not reported").
+   - Confirm or override the triage tier (override requires a reason). Confirm or dismiss each triage flag (dismissal requires a reason).
+   - Add clinician notes, tick the attestation, and **Sign off & lock case**. Sign-off is atomic and immutable; all decisions are written to `override_events` and `audit_logs`.
+4. **Hand off** (unlocked only after sign-off):
+   - **Download consult PDF** — A4 report with redacted ECG, verified intervals, AI vs clinician values, triage rationale, flags, guideline notes, quality notes, attestation, and disclaimer.
+   - **Create expiring link** — choose 1–72 h (default 24 h), copy the one-time URL, and share it. Links can be revoked instantly. Expired/revoked links return `410 Gone`; unknown tokens return `404`; neither leaks image bytes or case data.
+
+Seed/demo strips are synthetic waveforms generated for this project and contain no real patient data. The `fixtures/exif_metadata.*` files exist to prove the Privacy Gate rejects metadata-bearing uploads.
+
+---
+
+## Testing
+
+```bash
+# Everything
+npm test
+
+# Web unit tests (cross-language HMAC vector, Invariant 3 handoff guard,
+# verification rules, geometry/homography, handoff rendering/escaping, PDF smoke)
+npm run test:web
+
+# Inference tests (Invariant 1 Privacy Gate, Invariant 2 Quality Gate, triage rules)
+npm run test:inference
+```
+
+- Web: **51 tests** across 6 files (`apps/web/tests/`).
+- Inference: **62 tests** (`services/inference/tests/`).
+
+Type-check and production build:
+
+```bash
+npm --prefix apps/web run typecheck
+npm run build
+```
+
+---
+
+## API overview
+
+| Method & path | Auth | Purpose |
+|---------------|------|---------|
+| `POST /api/auth/login` | public | Credential login (scrypt verify), sets `HttpOnly`, `SameSite=Lax` `cb_session` cookie (SHA-256 hash stored in `sessions`) |
+| `POST /api/auth/logout` | session | Revokes current session |
+| `GET /api/me` | session | Current clinician |
+| `GET /api/cases` | session | Facility case summaries |
+| `POST /api/cases` | session | Multipart upload (`image`, `redaction_attestation=true`, `redaction_confirmed_at`, optional `client_processing_ms`). Validates attestation/TTL/size/MIME, computes HMAC proof, calls inference, stores AES-256-GCM encrypted file + case row + audit log |
+| `GET /api/cases/[id]` | session | Full case row (facility-scoped) |
+| `GET /api/cases/[id]/image` | session | Decrypted redacted image bytes |
+| `POST /api/cases/[id]/verify` | session | Validates every decision + attestation, signs off atomically, writes `override_events` and audit log; rejects double sign-off with `409` |
+| `GET /api/cases/[id]/pdf` | session | Signed-off consult PDF |
+| `GET/POST /api/cases/[id]/handoff` | session | List links / create a link (signed-off cases only) |
+| `POST /api/cases/[id]/handoff/[linkId]/revoke` | session | Revoke a link |
+| `GET /handoff/[token]` | public token | Read-only consult page; `404`/`410` when inactive |
+| `GET /handoff/[token]/image` | public token | Redacted ECG bytes; `404`/`410` plain-text denial before any storage read |
+| `GET /health` (inference) | internal | Worker health |
+
+Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation`, `redaction_confirmed_at`; header `X-Redaction-Proof`).
+
+---
+
+## Privacy & security notes
+
+- **Zero-PII boundary:** only freshly re-encoded redacted images cross the boundary; the original file, file name, EXIF/GPS, and camera timestamps stay in the browser tab.
+- **Container validation** at the inference worker is a whitelist: PNG chunks limited to `IHDR/PLTE/IDAT/IEND/sRGB/gAMA/cHRM/pHYs/bKGD/tRNS/iCCP`; WebP chunks limited to `VP8 /VP8L/VP8X/ALPH/ANIM/ANMF/ICCP`. Anything else (`eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`, private chunks) is rejected before decoding.
+- **Proof binding:** `X-Redaction-Proof = HMAC_SHA256(INFERENCE_SHARED_SECRET, sha256(image_bytes) + ":" + redaction_confirmed_at)`. The inference worker verifies it independently; the web gateway also rejects missing/stale/future attestations before forwarding.
+- **Auth:** passwords are `scrypt` hashes with per-user salts; sessions are random 256-bit tokens stored only as SHA-256 hashes; cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS origins.
+- **Storage:** AES-256-GCM with a random 96-bit IV per file and 128-bit auth tag; storage paths are validated to stay inside `STORAGE_DIR`.
+- **Headers:** `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, restrictive `Permissions-Policy`; public handoff responses add `no-store`, `noindex`, `no-referrer`, and a strict CSP. Public handoff HTML escapes all clinician/automated text.
+- **Audit immutability:** PostgreSQL triggers reject updates/deletes on `override_events` and `audit_logs`. The public handoff only ever exposes the link ID and case ID, never the raw token.
+- **PWA:** offline fallback page, manifest, and cache-first shell assets; API calls are never cached by the service worker.
+
+### Known MVP limitations
+
+- Demo seeding, single-facility scoping (`facility_code`), and no rate limiting / MFA yet — add these before a public deployment.
+- The inference worker is a classical signal-processing pipeline tuned for clean synthetic strips; it is decision support, not a validated diagnostic model.
+- Encrypted image storage is a local filesystem volume; swap in object storage with the same interface for multi-instance deployments.
+- Retention purge is a runnable script, not an in-process scheduler — schedule it with cron or your platform's job runner.

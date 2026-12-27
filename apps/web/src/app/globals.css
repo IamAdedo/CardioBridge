@@ -1,0 +1,103 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+:root {
+  color-scheme: light;
+  --cb-navy: #0b2f35;
+  --cb-teal: #0e7490;
+  --cb-mint: #7dd3c7;
+  --cb-paper: #f4f7f7;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  background-color: var(--cb-paper);
+  color: #0f2429;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+::selection {
+  background: #ccebed;
+  color: #0b2f35;
+}
+
+button,
+a,
+input,
+textarea,
+select {
+  outline-color: #0e7490;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: #0e7490;
+}
+
+.cb-app-bg {
+  background-color: #f4f7f7;
+  background-image:
+    radial-gradient(1200px 600px at 100% -10%, rgba(14, 116, 144, 0.07), transparent 60%),
+    radial-gradient(900px 500px at -10% 110%, rgba(125, 211, 199, 0.12), transparent 55%);
+  background-attachment: fixed;
+}
+
+.cb-card {
+  border-radius: 1rem;
+  background: #ffffff;
+  border: 1px solid #dce6e8;
+  box-shadow: 0 1px 2px rgba(15, 36, 41, 0.04), 0 8px 24px -18px rgba(15, 36, 41, 0.18);
+}
+
+.cb-focus:focus-visible {
+  outline: 2px solid #0e7490;
+  outline-offset: 2px;
+}
+
+.cb-scroll::-webkit-scrollbar {
+  height: 8px;
+  width: 8px;
+}
+
+.cb-scroll::-webkit-scrollbar-thumb {
+  background: #c7d5d8;
+  border-radius: 999px;
+}
+
+.cb-canvas-checker {
+  background-color: #eef3f4;
+  background-image:
+    linear-gradient(45deg, #e2ebed 25%, transparent 25%),
+    linear-gradient(-45deg, #e2ebed 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e2ebed 75%),
+    linear-gradient(-45deg, transparent 75%, #e2ebed 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+@media print {
+  .cb-no-print {
+    display: none !important;
+  }
+}

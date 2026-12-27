@@ -1,0 +1,19 @@
+{
+  "name": "cardiobridge",
+  "version": "1.0.0-mvp",
+  "private": true,
+  "description": "CardioBridge — privacy-first, human-in-the-loop 12-lead ECG triage & consult handoff",
+  "scripts": {
+    "dev": "npm --prefix apps/web run dev",
+    "build": "npm --prefix apps/web run build",
+    "start": "npm --prefix apps/web run start",
+    "lint": "npm --prefix apps/web run lint",
+    "test": "npm run test:web && npm run test:inference",
+    "test:web": "npm --prefix apps/web run test",
+    "test:inference": "cd services/inference && .venv/Scripts/python -m pytest -q",
+    "test:inference:posix": "cd services/inference && .venv/bin/python -m pytest -q",
+    "db:setup": "npm --prefix apps/web run db:setup",
+    "db:seed": "npm --prefix apps/web run db:seed",
+    "db:purge": "npm --prefix apps/web run db:purge"
+  }
+}

@@ -1,0 +1,24 @@
+# Version control / local env
+.git
+.gitignore
+.env
+.env.local
+.env.*.local
+
+# Dependencies and build output (rebuilt inside the image)
+**/node_modules
+**/.next
+**/.venv
+**/__pycache__
+**/.pytest_cache
+apps/web/.data
+apps/web/.env.local
+apps/web/tsconfig.tsbuildinfo
+
+# Not required in the web image build context
+docs
+fixtures
+scripts
+coverage
+*.log
+.DS_Store

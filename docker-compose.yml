@@ -1,0 +1,78 @@
+# CardioBridge MVP — local / single-host stack
+#   cp .env.example .env   # then set STORAGE_ENCRYPTION_KEY
+#   docker compose up --build
+# Web:       http://localhost:3000
+# Inference: internal only (http://inference:8000)
+# Postgres:  localhost:5432 (override credentials below for shared deployments)
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: cardiobridge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cardiobridge}
+      POSTGRES_DB: cardiobridge
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - cb_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cardiobridge -d cardiobridge"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  inference:
+    build:
+      context: ./services/inference
+    restart: unless-stopped
+    environment:
+      INFERENCE_SHARED_SECRET: ${INFERENCE_SHARED_SECRET:-dev-inference-secret-change-me}
+      INFERENCE_MODE: ${INFERENCE_MODE:-auto}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-1200000}
+      PROOF_MAX_AGE_SECONDS: ${PROOF_MAX_AGE_SECONDS:-3600}
+      PROOF_MAX_FUTURE_SKEW_SECONDS: ${PROOF_MAX_FUTURE_SKEW_SECONDS:-300}
+      MAX_IMAGE_PIXELS: ${MAX_IMAGE_PIXELS:-24000000}
+    # No public port: only the web gateway can reach the inference worker.
+    expose:
+      - "8000"
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://cardiobridge:${POSTGRES_PASSWORD:-cardiobridge}@db:5432/cardiobridge
+      DATABASE_URL_DIRECT: postgres://cardiobridge:${POSTGRES_PASSWORD:-cardiobridge}@db:5432/cardiobridge
+      DATABASE_SSL: "false"
+      STORAGE_DIR: /data/storage
+      STORAGE_ENCRYPTION_KEY: ${STORAGE_ENCRYPTION_KEY:?Set STORAGE_ENCRYPTION_KEY in .env (openssl rand -base64 32)}
+      INFERENCE_URL: http://inference:8000
+      INFERENCE_SHARED_SECRET: ${INFERENCE_SHARED_SECRET:-dev-inference-secret-change-me}
+      INFERENCE_TIMEOUT_MS: ${INFERENCE_TIMEOUT_MS:-12000}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-http://localhost:3000}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-7}
+      HANDOFF_TTL_HOURS: ${HANDOFF_TTL_HOURS:-24}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      SEED_DEMO_CLINICIAN: ${SEED_DEMO_CLINICIAN:-true}
+      SEED_CLINICIAN_EMAIL: ${SEED_CLINICIAN_EMAIL:-doctor@cardiobridge.local}
+      SEED_CLINICIAN_PASSWORD: ${SEED_CLINICIAN_PASSWORD:-demo1234}
+      SEED_CLINICIAN_NAME: ${SEED_CLINICIAN_NAME:-Dr. Ada Okafor}
+      SEED_CLINICIAN_ROLE: ${SEED_CLINICIAN_ROLE:-junior_doctor}
+      SEED_FACILITY_CODE: ${SEED_FACILITY_CODE:-PHC-LAG-001}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    volumes:
+      - cb_storage:/data/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      inference:
+        condition: service_healthy
+
+volumes:
+  cb_pgdata:
+  cb_storage:
