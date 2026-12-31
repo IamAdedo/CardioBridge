@@ -132,9 +132,11 @@ npm run dev                      # http://localhost:3000
 ### Option C — Neon managed Postgres
 
 1. Create a Neon project/database.
-2. Put the **pooled** connection string (with `sslmode=require`) in `DATABASE_URL` and the **direct** connection string in `DATABASE_URL_DIRECT` in `.env`.
+2. Put the **pooled** connection string in `DATABASE_URL` and the **direct** connection string in `DATABASE_URL_DIRECT` in `.env`, both ending in `?uselibpqcompat=true&sslmode=require` (the `uselibpqcompat` flag silences `pg`'s SSL-mode compatibility warning while still enforcing TLS).
 3. Set `DATABASE_SSL` to empty (auto-detect) or `true`. Leave `db:setup`/`db:seed` running with `DATABASE_URL_DIRECT`.
 4. Run `npm run db:setup && npm run db:seed` (or `node apps/web/scripts/db-setup.mjs` from the repo root after configuring env). The SQL is plain PostgreSQL and uses only `pgcrypto` for `gen_random_uuid()`.
+
+To run local dev scripts/server against Neon while keeping local Docker Postgres in the root `.env`, put the Neon URLs in `apps/web/.env.local`; it overrides the root `.env` for both the Next server and `db:*` scripts. Remove that file to revert.
 
 Deploy the web app to any Node host (or the provided Docker image) with the same variables. Set `NEXT_PUBLIC_APP_URL` to the public HTTPS origin so session cookies are marked `Secure`, and make sure `INFERENCE_URL` points to a reachable inference worker with the same `INFERENCE_SHARED_SECRET`.
 
@@ -200,7 +202,20 @@ npm run test:inference
 ```
 
 - Web: **51 tests** across 6 files (`apps/web/tests/`).
-- Inference: **62 tests** (`services/inference/tests/`).
+- Inference: **66 tests** (`services/inference/tests/`).
+
+Redaction-aware inference: the client burns black redaction bars into the image before upload. The quality gate and ECG trace extractor explicitly mask those thick solid-black blocks, so headers/footers do not trigger a false border-clipping failure, skew the blur/glare metrics, or get mistaken for the rhythm strip. Thin waveform lines touching the edge still fail clipping (`test_client_redaction_boxes_do_not_trigger_false_border_clipping`, `test_redaction_boxes_do_not_mask_real_border_clipping`, `test_thin_black_border_line_still_counts_as_clipping`).
+
+Real-browser smoke test (Playwright driving installed Chrome — no browser download):
+
+```bash
+# Requires the seeded web app on :3000 and inference worker on :8000
+npm run test:browser
+```
+
+Covers **45 checks** through the browser UI: login, capture/redaction/attestation gating, quality-gated upload, review + sign-off lock, PDF download, active/revoked/unknown handoff access (410/404 with zero image bytes), AF override flow (adjust HR, dismiss flag, override tier), quality-failure recapture UI, and the case worklist. Artifacts land in `apps/web/.data/browser/`. Override `BROWSER_TEST_BASE_URL`, `PLAYWRIGHT_CHANNEL`, or `SEED_CLINICIAN_*` via env if needed.
+
+Verified against Neon managed Postgres (PG 17, eu-central-1): migrations + seed via direct URL, runtime via pooled URL with TLS, all unit suites and the browser smoke flow green.
 
 Type-check and production build:
 

@@ -12,7 +12,8 @@
     "test": "vitest run",
     "db:setup": "node scripts/db-setup.mjs",
     "db:seed": "node scripts/seed.mjs",
-    "db:purge": "node scripts/purge-expired.mjs"
+    "db:purge": "node scripts/purge-expired.mjs",
+    "test:browser": "node scripts/browser-smoke.mjs"
   },
   "dependencies": {
     "lucide-react": "1.96.0",
@@ -30,6 +31,7 @@
     "@types/pg": "8.23.1",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "playwright": "^1.66.1",
     "postcss": "^8.5.0",
     "tailwindcss": "4.3.5",
     "typescript": "^5.9.0",
