@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from app.quality import _luminance
+from app.quality import _luminance, _redaction_mask
 
 
 class SignalExtractionError(RuntimeError):
@@ -299,7 +299,13 @@ def _measure_beat(
     }
 
 
-def _extract_lead_net(arr: np.ndarray, gray: np.ndarray, row: int, col: int) -> float | None:
+def _extract_lead_net(
+    arr: np.ndarray,
+    gray: np.ndarray,
+    row: int,
+    col: int,
+    redactions: np.ndarray | None = None,
+) -> float | None:
     """Extract a lead cell from a standard 3x4 layout and return net QRS deflection in mV."""
     h, w = gray.shape
     x0 = int(w * 0.06)
@@ -316,6 +322,8 @@ def _extract_lead_net(arr: np.ndarray, gray: np.ndarray, row: int, col: int) -> 
         return None
     cell_gray = gray[cy0:cy1, cx0:cx1]
     dark = cell_gray < 110
+    if redactions is not None:
+        dark = dark & ~redactions[cy0:cy1, cx0:cx1]
     row_counts = dark.sum(axis=1)
     if row_counts.max() < 10:
         return None
@@ -429,8 +437,12 @@ def analyze_ecg(arr: np.ndarray, quality_status: str = "pass") -> dict[str, Any]
     mv_per_px = 0.1 / px_per_mm
     fs = 1000.0 / ms_per_px  # samples per second
 
+    # Ignore client-side redaction bars when locating and tracing the waveform;
+    # otherwise a black footer strip would be mistaken for the rhythm strip.
+    redactions = _redaction_mask(arr_f)
+
     # Locate rhythm strip baseline row in the bottom band (below the 3 lead rows).
-    dark = gray < 105
+    dark = (gray < 105) & ~redactions
     lower_start = int(h * 0.72)
     lower_dark = dark[lower_start:, :]
     if lower_dark.size == 0 or lower_dark.sum() < 30:
@@ -526,8 +538,8 @@ def analyze_ecg(arr: np.ndarray, quality_status: str = "pass") -> dict[str, Any]
     axis_deg = None
     axis_conf = "low"
     try:
-        net_i_px = _extract_lead_net(arr_f, gray, row=0, col=0)
-        net_avf_px = _extract_lead_net(arr_f, gray, row=2, col=1)
+        net_i_px = _extract_lead_net(arr_f, gray, row=0, col=0, redactions=redactions)
+        net_avf_px = _extract_lead_net(arr_f, gray, row=2, col=1, redactions=redactions)
         if net_i_px is not None and net_avf_px is not None:
             net_i = net_i_px * mv_per_px
             net_avf = net_avf_px * mv_per_px

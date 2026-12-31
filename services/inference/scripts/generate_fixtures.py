@@ -222,11 +222,30 @@ def render_strip(
             cy0 = LEAD_Y0 + row * ROW_H
             baseline = ROW_BASELINES[row]
             draw.text((cx0 + 10, cy0 + 8), lead, fill=LABEL, font=font)
-            t_vals = np.arange(COL_W, dtype=np.float64) / PX_PER_SEC
-            times = _beat_times(duration_cell, hr, rhythm, noise_seed)
-            mv = _waveform(t_vals, lead, params, times)
-            ys = baseline - mv * MV_TO_PX
-            points = [(cx0 + i, float(ys[i])) for i in range(COL_W)]
+            if clipped and col == 0:
+                # Lead waveforms run off the left paper edge; the first QRS is cut by the border.
+                xs = np.arange(0, cx0 + COL_W)
+                t_vals = xs / PX_PER_SEC
+                rr = 60.0 / hr
+                times = [i * rr for i in range(0, 8)]
+                mv = _waveform(t_vals, lead, params, times)
+                ys = baseline - mv * MV_TO_PX
+                points = [(int(x), float(ys[i])) for i, x in enumerate(xs)]
+            elif clipped and col == 3:
+                # Lead waveforms run off the right paper edge; the last QRS is cut by the border.
+                xs = np.arange(cx0, W)
+                t_vals = (xs - (W - 1)) / PX_PER_SEC
+                rr = 60.0 / hr
+                times = [i * rr for i in range(-8, 1)]
+                mv = _waveform(t_vals, lead, params, times)
+                ys = baseline - mv * MV_TO_PX
+                points = [(int(x), float(ys[i])) for i, x in enumerate(xs)]
+            else:
+                t_vals = np.arange(COL_W, dtype=np.float64) / PX_PER_SEC
+                times = _beat_times(duration_cell, hr, rhythm, noise_seed)
+                mv = _waveform(t_vals, lead, params, times)
+                ys = baseline - mv * MV_TO_PX
+                points = [(cx0 + i, float(ys[i])) for i in range(COL_W)]
             draw.line(points, fill=TRACE, width=2, joint="curve")
 
     # Bottom rhythm strip (lead II, full width)

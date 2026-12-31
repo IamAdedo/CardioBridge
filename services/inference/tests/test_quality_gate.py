@@ -37,6 +37,80 @@ def test_quality_fixture_classification(fixture, expected_status, expected_block
     assert report["blocking_failures"] == expected_blocking
 
 
+def _burn_redaction_bars(arr: np.ndarray) -> np.ndarray:
+    out = arr.copy()
+    h, w = out.shape[:2]
+    out[: max(24, round(h * 0.14)), :, :] = 0
+    out[round(h * 0.965) :, :, :] = 0
+    return out
+
+
+def test_client_redaction_boxes_do_not_trigger_false_border_clipping():
+    # Browsers burn solid black rectangles over identifiers before upload. Those
+    # redaction bars touch the image edges and are pure black, but they are not
+    # clipped ECG waveforms.
+    base = _load("normal_sinus.png")
+    redacted = _burn_redaction_bars(base)
+
+    report = audit_quality(redacted)
+    assert report["checks"]["clipping"]["status"] == "pass"
+    assert report["status"] == "pass"
+    assert report["blocking_failures"] == []
+
+    # An additional user-drawn box in the middle is still not border clipping.
+    h, w = redacted.shape[:2]
+    extra = redacted.copy()
+    extra[round(h * 0.4) : round(h * 0.5), round(w * 0.3) : round(w * 0.42), :] = 0
+    assert audit_quality(extra)["checks"]["clipping"]["status"] == "pass"
+
+    # Redaction strips do not break rhythm-strip extraction or change measurements.
+    raw_result = run_pipeline(base, mode="auto")
+    redacted_result = run_pipeline(redacted, mode="auto")
+    assert redacted_result["triage"]["tier"] == "routine_review"
+    assert redacted_result["quality"]["status"] == "pass"
+    assert redacted_result["measurements"] is not None
+    assert (
+        redacted_result["measurements"]["intervals"]["hr_bpm"]["value"]
+        == raw_result["measurements"]["intervals"]["hr_bpm"]["value"]
+    )
+
+
+def test_redaction_boxes_do_not_mask_real_border_clipping():
+    arr = _burn_redaction_bars(_load("artifact_clipped.png"))
+
+    report = audit_quality(arr)
+    assert report["checks"]["clipping"]["status"] == "fail"
+    assert "clipping" in report["blocking_failures"]
+    result = run_pipeline(arr, mode="auto")
+    assert result["quality"]["status"] == "fail"
+    assert result["triage"]["tier"] != "routine_review"
+    assert result["measurements"] is None
+
+
+def test_redaction_boxes_do_not_mask_blur_glare_or_low_contrast():
+    for fixture, blocking in [
+        ("blurred.png", "blur"),
+        ("glare.png", "glare"),
+        ("low_contrast.png", "grid_contrast"),
+        ("baseline_wander.png", "baseline_wander"),
+    ]:
+        arr = _burn_redaction_bars(_load(fixture))
+        report = audit_quality(arr)
+        assert blocking in report["blocking_failures"], (fixture, report["blocking_failures"])
+        result = run_pipeline(arr, mode="auto")
+        assert result["quality"]["status"] == "fail"
+        assert result["triage"]["tier"] != "routine_review"
+        assert result["measurements"] is None
+
+
+def test_thin_black_border_line_still_counts_as_clipping():
+    arr = _load("normal_sinus.png").copy()
+    arr[-2:, :, :] = 0  # 2 px black line: too thin to be a redaction box
+
+    report = audit_quality(arr)
+    assert report["checks"]["clipping"]["status"] == "fail"
+
+
 def test_skew_angle_estimated_from_grid_orientation():
     report = audit_quality(_load("skewed.png"))
     assert abs(report["metrics"]["skew_deg"] - 3.0) <= 0.6

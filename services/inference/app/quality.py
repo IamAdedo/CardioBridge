@@ -33,7 +33,7 @@ def _luminance(arr: np.ndarray) -> np.ndarray:
     return 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
 
 
-def _laplacian_variance(gray: np.ndarray) -> float:
+def _laplacian_variance(gray: np.ndarray, safe: np.ndarray | None = None) -> float:
     if gray.shape[0] < 5 or gray.shape[1] < 5:
         return 0.0
     g = gray[1:-1, 1:-1]
@@ -44,10 +44,15 @@ def _laplacian_variance(gray: np.ndarray) -> float:
         + gray[1:-1, :-2]
         + gray[1:-1, 2:]
     )
+    if safe is not None:
+        inner = safe[1:-1, 1:-1]
+        if int(inner.sum()) < 1000:
+            return 0.0
+        return float(lap[inner].var())
     return float(lap.var())
 
 
-def _glare_fraction(arr: np.ndarray) -> float:
+def _glare_fraction(arr: np.ndarray, redactions: np.ndarray | None = None) -> float:
     h, w = arr.shape[:2]
     y0, y1 = int(h * 0.10), max(int(h * 0.90), int(h * 0.10) + 1)
     x0, x1 = int(w * 0.05), max(int(w * 0.95), int(w * 0.05) + 1)
@@ -55,6 +60,12 @@ def _glare_fraction(arr: np.ndarray) -> float:
     mn = central.min(axis=2)
     mx = central.max(axis=2)
     glare = (mn >= 250) & ((mx - mn) <= 8)
+    if redactions is not None:
+        visible = ~redactions[y0:y1, x0:x1]
+        total = int(visible.sum())
+        if total == 0:
+            return 0.0
+        return float((glare & visible).sum() / total)
     return float(glare.mean())
 
 
@@ -68,8 +79,47 @@ def _grid_contrast(arr: np.ndarray, gray: np.ndarray) -> float:
     return max(0.0, p95 - p5)
 
 
-def _clipping_metrics(gray: np.ndarray) -> tuple[float, float]:
-    dark = gray < 95
+def _morph(mask: np.ndarray, iterations: int, mode: str) -> np.ndarray:
+    for _ in range(iterations):
+        padded = np.pad(mask, 1, mode="constant", constant_values=False)
+        neighbours = (
+            padded[1:-1, 1:-1],
+            padded[:-2, 1:-1],
+            padded[2:, 1:-1],
+            padded[1:-1, :-2],
+            padded[1:-1, 2:],
+            padded[:-2, :-2],
+            padded[:-2, 2:],
+            padded[2:, :-2],
+            padded[2:, 2:],
+        )
+        result = neighbours[0]
+        for neighbour in neighbours[1:]:
+            result = result & neighbour if mode == "erode" else result | neighbour
+        mask = result
+    return mask
+
+
+def _redaction_mask(arr: np.ndarray) -> np.ndarray:
+    """Locate solid saturated-black blocks, which are client-side redaction bars.
+
+    Redaction boxes are legal, expected content in the privacy-first upload and
+    are far thicker than an ECG trace. A morphological opening keeps only blobs
+    at least 5x5 px of pure black, then dilates back over the antialiased or
+    WebP-compressed boundary. Thin dark traces - including genuine border
+    clipping - are preserved and still count toward the clipping check.
+    """
+    black = arr.max(axis=2) <= 8
+    if not black.any():
+        return np.zeros(black.shape, dtype=bool)
+    core = _morph(black, 2, "erode")
+    if not core.any():
+        return np.zeros(black.shape, dtype=bool)
+    return _morph(core, 5, "dilate")
+
+
+def _clipping_metrics(gray: np.ndarray, redactions: np.ndarray) -> tuple[float, float]:
+    dark = (gray < 95) & ~redactions
     band = 3
     edge_ratios = {
         "top": float(dark[:band, :].mean()),
@@ -78,7 +128,7 @@ def _clipping_metrics(gray: np.ndarray) -> tuple[float, float]:
         "right": float(dark[:, -band:].mean()),
     }
     max_edge = max(edge_ratios.values())
-    saturated_dark = float((gray <= 5).mean())
+    saturated_dark = float(((gray <= 5) & ~redactions).mean())
     return max_edge, saturated_dark
 
 
@@ -119,11 +169,14 @@ def _estimate_skew_deg(arr: np.ndarray, gray: np.ndarray) -> float:
     return round(-peak, 1)
 
 
-def _baseline_wander_ratio(gray: np.ndarray) -> float:
+def _baseline_wander_ratio(gray: np.ndarray, redactions: np.ndarray | None = None) -> float:
     h, w = gray.shape
     # Focus on the bottom band where the rhythm strip sits (exclude lead rows/labels).
-    lower = gray[int(h * 0.78) :, :]
+    top = int(h * 0.78)
+    lower = gray[top:, :]
     dark = lower < 100
+    if redactions is not None:
+        dark = dark & ~redactions[top:, :]
     counts = dark.sum(axis=0)
     valid = (counts >= 1) & (counts <= 80)
     if valid.sum() < max(30, int(w * 0.25)):
@@ -155,6 +208,7 @@ def audit_quality(arr: np.ndarray) -> dict[str, Any]:
     arr = np.asarray(arr, dtype=np.float64)
     h, w = arr.shape[:2]
     gray = _luminance(arr)
+    redactions = _redaction_mask(arr)
 
     # 1. Resolution
     if w < MIN_WIDTH or h < MIN_HEIGHT:
@@ -167,8 +221,9 @@ def audit_quality(arr: np.ndarray) -> dict[str, Any]:
     else:
         resolution = _check("pass", f"Resolution {w}x{h} is adequate.", width=w, height=h)
 
-    # 2. Blur
-    lap_var = _laplacian_variance(gray)
+    # 2. Blur — measure only the visible ECG; redaction edges must not inflate sharpness.
+    safe = ~_morph(redactions, 2, "dilate")
+    lap_var = _laplacian_variance(gray, safe)
     if lap_var < 55.0:
         blur = _check("fail", f"Sharpness too low (Laplacian variance {lap_var:.1f}).", laplacian_variance=round(lap_var, 2))
     elif lap_var < 110.0:
@@ -176,8 +231,8 @@ def audit_quality(arr: np.ndarray) -> dict[str, Any]:
     else:
         blur = _check("pass", f"Sharpness adequate (Laplacian variance {lap_var:.1f}).", laplacian_variance=round(lap_var, 2))
 
-    # 3. Glare
-    glare = _glare_fraction(arr)
+    # 3. Glare — fraction of the visible (non-redacted) field, not the black bars.
+    glare = _glare_fraction(arr, redactions)
     if glare > 0.08:
         glare_check = _check("fail", f"Glare covers {glare * 100:.1f}% of the central field.", glare_fraction=round(glare, 4))
     elif glare > 0.04:
@@ -195,7 +250,7 @@ def audit_quality(arr: np.ndarray) -> dict[str, Any]:
         grid = _check("pass", f"Grid contrast adequate ({contrast:.1f} levels).", contrast=round(contrast, 2))
 
     # 5. Clipping
-    max_edge, saturated_dark = _clipping_metrics(gray)
+    max_edge, saturated_dark = _clipping_metrics(gray, redactions)
     if max_edge > 0.012 or saturated_dark > 0.08:
         clipping = _check(
             "fail",
@@ -228,7 +283,7 @@ def audit_quality(arr: np.ndarray) -> dict[str, Any]:
         skew = _check("pass", "Page alignment acceptable.", skew_deg=skew_deg)
 
     # 7. Baseline wander
-    wander = _baseline_wander_ratio(gray)
+    wander = _baseline_wander_ratio(gray, redactions)
     if wander > 0.15:
         wander_check = _check("fail", f"Severe baseline wander ({wander * 100:.1f}% of height).", wander_ratio=round(wander, 4))
     elif wander > 0.06:
