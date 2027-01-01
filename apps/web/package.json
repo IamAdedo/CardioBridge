@@ -14,6 +14,7 @@
     "db:seed": "node scripts/seed.mjs",
     "db:purge": "node scripts/purge-expired.mjs",
     "db:rotate-storage-key": "node scripts/rotate-storage-key.mjs",
+    "db:clinician": "node scripts/manage-clinician.mjs",
     "test:browser": "node scripts/browser-smoke.mjs",
     "test:mfa": "node scripts/mfa-smoke.mjs"
   },

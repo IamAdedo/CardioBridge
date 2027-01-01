@@ -35,7 +35,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
 # Operational scripts + SQL migrations. /app/scripts resolves repoRoot to "/", so
 # migrations must live at /db/migrations inside the image.
-COPY --chown=nextjs:nodejs apps/web/scripts/db-setup.mjs apps/web/scripts/load-env.mjs apps/web/scripts/seed.mjs apps/web/scripts/purge-expired.mjs apps/web/scripts/rotate-storage-key.mjs ./scripts/
+COPY --chown=nextjs:nodejs apps/web/scripts/db-setup.mjs apps/web/scripts/load-env.mjs apps/web/scripts/seed.mjs apps/web/scripts/purge-expired.mjs apps/web/scripts/rotate-storage-key.mjs apps/web/scripts/manage-clinician.mjs ./scripts/
 COPY --chown=nextjs:nodejs db/migrations /db/migrations
 COPY --chown=nextjs:nodejs apps/web/docker-entrypoint.sh ./docker-entrypoint.sh
 RUN chmod +x ./docker-entrypoint.sh
@@ -44,6 +44,6 @@ USER nextjs
 EXPOSE 3000
 
 HEALTHCHECK --interval=20s --timeout=5s --start-period=20s --retries=5 \
-  CMD node -e "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 ENTRYPOINT ["./docker-entrypoint.sh"]

@@ -55,6 +55,15 @@ function getDecryptionKeys(): Buffer[] {
   return keys;
 }
 
+export function hasValidStorageEncryptionKey(): boolean {
+  try {
+    getEncryptionKey();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function encryptBuffer(plaintext: Buffer): Buffer {
   const iv = randomBytes(IV_LENGTH);
   const cipher = createCipheriv("aes-256-gcm", getEncryptionKey(), iv, { authTagLength: TAG_LENGTH });

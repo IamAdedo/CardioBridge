@@ -232,6 +232,47 @@ If you change `STORAGE_ENCRYPTION_KEY` without step 2's previous key or step 3's
 
 ---
 
+## Clinician account management
+
+Use the CLI to create real clinician accounts, change passwords, disable accounts (the seeded demo account, a departed clinician, or a compromised account), or reset a lost authenticator. It connects using `DATABASE_URL_DIRECT` (falls back to `DATABASE_URL`) and never accepts passwords as command-line arguments — pass them via the `CLINICIAN_PASSWORD` environment variable or piped stdin, and never echo the value.
+
+```bash
+# List accounts (email, name, role, facility, MFA status, disabled)
+npm --prefix apps/web run db:clinician -- list
+
+# Create a clinician (password read from CLINICIAN_PASSWORD or stdin; minimum 12 chars)
+read -s -p "New password: " CLINICIAN_PASSWORD; echo
+export CLINICIAN_PASSWORD
+npm --prefix apps/web run db:clinician -- create \
+  --email doctor@clinic.org --name "Dr. Amaka Eze" \
+  --role consultant_cardiologist --facility PHC-LAG-001
+unset CLINICIAN_PASSWORD
+
+# Replace a password (revokes that account's sessions and pending MFA challenges)
+read -s -p "New password: " CLINICIAN_PASSWORD; echo
+printf '%s' "$CLINICIAN_PASSWORD" | npm --prefix apps/web run db:clinician -- set-password --email doctor@clinic.org
+unset CLINICIAN_PASSWORD
+
+# Disable an account (replaces the password with a non-matching marker and revokes active sessions/challenges)
+npm --prefix apps/web run db:clinician -- disable --email doctor@cardiobridge.local
+
+# Remove MFA enrollment and challenges (e.g. lost authenticator)
+npm --prefix apps/web run db:clinician -- reset-mfa --email doctor@clinic.org
+```
+
+Valid roles: `junior_doctor`, `ecg_technologist`, `nurse`, `consultant_cardiologist`, `admin`.
+
+- **Docker Compose:** `docker compose exec web node /app/scripts/manage-clinician.mjs list` (same flags; the image includes the script).
+- **Vercel / Neon production:** run from a trusted machine with the Neon direct connection string in the process environment (never paste it into shell history on a shared host):
+  ```bash
+  DATABASE_URL_DIRECT='postgres://...neon.tech/neondb?sslmode=require' DATABASE_SSL=true \
+    npm --prefix apps/web run db:clinician -- list
+  ```
+  To provision the first production clinician and close the public demo login, run `create` for the real account (saving its password in your password manager), verify sign-in, then run `disable --email doctor@cardiobridge.local`. `SEED_DEMO_CLINICIAN=false` (Compose defaults to `true`) prevents the container entrypoint from re-seeding the demo account on restart.
+- Account changes are not yet written to `audit_logs` by the CLI; use `list` and your password manager/secret store as the source of truth until an admin console exists.
+
+---
+
 ## Retention purge scheduling
 
 > **Full runbook:** [`docs/operations.md`](docs/operations.md) documents exactly what the purge deletes and preserves, every trigger mode, Vercel Cron activation/verification/logs, plan limits, secret rotation, and external cron/systemd/Task Scheduler examples.
@@ -319,7 +360,7 @@ npm run test:web
 npm run test:inference
 ```
 
-- Web: **85 tests** across 11 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage + key-rotation tests (`storage.test.ts`), retention purge/auth tests (`retention.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
+- Web: **88 tests** across 12 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage + key-rotation tests (`storage.test.ts`), retention purge/auth tests (`retention.test.ts`), health-check tests (`health.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
 - Inference: **66 tests** (`services/inference/tests/`).
 
 Redaction-aware inference: the client burns black redaction bars into the image before upload. The quality gate and ECG trace extractor explicitly mask those thick solid-black blocks, so headers/footers do not trigger a false border-clipping failure, skew the blur/glare metrics, or get mistaken for the rhythm strip. Thin waveform lines touching the edge still fail clipping (`test_client_redaction_boxes_do_not_trigger_false_border_clipping`, `test_redaction_boxes_do_not_mask_real_border_clipping`, `test_thin_black_border_line_still_counts_as_clipping`).
@@ -378,6 +419,7 @@ npm run build
 | `GET /handoff/[token]` | public token | Read-only consult page; `404`/`410` when inactive |
 | `GET /handoff/[token]/image` | public token | Redacted ECG bytes; `404`/`410` plain-text denial before any storage read |
 | `GET/POST /api/internal/purge` | `Authorization: Bearer <CRON_SECRET>` | Runs the retention purge (used by Vercel Cron; returns counts as JSON, `503` if unconfigured, `401` on bad auth) |
+| `GET /api/health` | public (safe metadata only) | Web readiness check: database connectivity, valid storage encryption key, and configured inference secret. Returns `200` when all pass, `503` with `status: "degraded"` otherwise; never exposes values. Used by the Docker `HEALTHCHECK` |
 | `GET /health` (inference) | internal | Worker health |
 
 Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation`, `redaction_confirmed_at`; header `X-Redaction-Proof`).
@@ -397,8 +439,8 @@ Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation
 
 ### Known MVP limitations
 
-- Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC, facility admin console, or self-service password reset yet — add those before a public deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
+- Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC, facility admin console/UI, or self-service password reset yet — provision and disable accounts with `npm run db:clinician` (see **Clinician account management**) and add an admin console/SSO before a public clinical deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
 - The inference worker is a classical signal-processing pipeline tuned for clean synthetic strips; it is decision support, not a validated diagnostic model.
 - Encrypted image storage defaults to a local filesystem volume; set `STORAGE_BACKEND=postgres` (migration `0004_case_images.sql`) to keep AES-256-GCM ciphertext in the database across serverless/multi-instance deployments, or swap in object storage behind the same `storage.ts` interface.
 - Retention purge runs automatically via Vercel Cron (`apps/web/vercel.json` → `/api/internal/purge` with `CRON_SECRET`), the Docker entrypoint loop (`PURGE_INTERVAL_SECONDS`, default daily), or the self-hosted Node in-process scheduler; set `PURGE_SCHEDULER=off` and schedule `npm run db:purge` / the HTTP endpoint if you prefer external cron. The purge is concurrency-safe and only writes `case_purged` events for rows it actually deletes.
-- The seeded demo clinician (`doctor@cardiobridge.local` / `demo1234`) is intended for demos only — remove it or replace it with a real bootstrap credential before holding real patient data.
+- The seeded demo clinician (`doctor@cardiobridge.local` / `demo1234`) is intended for demos only — create a real account with `db:clinician create`, verify sign-in, then run `db:clinician disable --email doctor@cardiobridge.local` before holding real patient data (and set `SEED_DEMO_CLINICIAN=false` on Docker hosts).
