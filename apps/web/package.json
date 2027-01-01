@@ -13,7 +13,8 @@
     "db:setup": "node scripts/db-setup.mjs",
     "db:seed": "node scripts/seed.mjs",
     "db:purge": "node scripts/purge-expired.mjs",
-    "test:browser": "node scripts/browser-smoke.mjs"
+    "test:browser": "node scripts/browser-smoke.mjs",
+    "test:mfa": "node scripts/mfa-smoke.mjs"
   },
   "dependencies": {
     "lucide-react": "1.96.0",

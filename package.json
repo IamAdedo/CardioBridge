@@ -15,6 +15,7 @@
     "db:setup": "npm --prefix apps/web run db:setup",
     "db:seed": "npm --prefix apps/web run db:seed",
     "db:purge": "npm --prefix apps/web run db:purge",
-    "test:browser": "npm --prefix apps/web run test:browser"
+    "test:browser": "npm --prefix apps/web run test:browser",
+    "test:mfa": "npm --prefix apps/web run test:mfa"
   }
 }

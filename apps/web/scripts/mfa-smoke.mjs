@@ -1,0 +1,276 @@
+// Real-browser smoke test for TOTP enrollment, challenge login, replay protection,
+// recovery codes, regeneration and disable.
+//
+// Prerequisites: web + database running (same stack as browser-smoke.mjs). Creates a
+// temporary clinician directly in Postgres, drives the UI, then removes the user.
+// Audit events are append-only and intentionally remain (de-identified, no email).
+//
+//   npm --prefix apps/web run test:mfa
+//
+// Uses installed Chrome by default; set PLAYWRIGHT_CHANNEL=bundled in CI.
+
+import { createHmac, randomBytes, scryptSync } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { chromium } from "playwright";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const webRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(webRoot, "..", "..");
+
+let dbUrl = process.env.DATABASE_URL;
+if (!dbUrl) {
+  try {
+    const envText = readFileSync(path.join(repoRoot, ".env"), "utf8");
+    dbUrl = envText.match(/^DATABASE_URL=(.+)$/m)?.[1]?.trim();
+  } catch {
+    // fall through to the explicit error below
+  }
+}
+if (!dbUrl) throw new Error("DATABASE_URL must be configured (env or root .env).");
+
+const BASE = process.env.BROWSER_TEST_BASE_URL || "http://localhost:3000";
+const browserChannel = process.env.PLAYWRIGHT_CHANNEL || "chrome";
+const email = `mfa-e2e-${Date.now()}@cardiobridge.local`;
+const password = "mfa-live-pass-123";
+const salt = randomBytes(16).toString("hex");
+const passwordHash = `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
+
+const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function base32Decode(input) {
+  const cleaned = input.toUpperCase().replace(/[\s=-]/g, "");
+  const bytes = [];
+  let bits = 0;
+  let value = 0;
+  for (const ch of cleaned) {
+    const idx = BASE32.indexOf(ch);
+    if (idx < 0) throw new Error(`bad base32 ${ch}`);
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+      value &= bits === 0 ? 0 : (1 << bits) - 1;
+    }
+  }
+  return Buffer.from(bytes);
+}
+function totpForStep(secret, step) {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const digest = createHmac("sha1", base32Decode(secret)).update(counter).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const binary =
+    ((digest[offset] & 0x7f) << 24) |
+    (digest[offset + 1] << 16) |
+    (digest[offset + 2] << 8) |
+    digest[offset + 3];
+  return String(binary % 1_000_000).padStart(6, "0");
+}
+const stepNow = () => Math.floor(Date.now() / 1000 / 30);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitForFreshStep(lastUsedStep) {
+  // Wait until we are in a new step and safely away from the boundary.
+  for (;;) {
+    const step = stepNow();
+    const msIntoStep = Date.now() % 30_000;
+    if (step > lastUsedStep && msIntoStep < 4000) return step;
+    await sleep(500);
+  }
+}
+async function waitForStableStep() {
+  for (;;) {
+    const msIntoStep = Date.now() % 30_000;
+    if (msIntoStep > 1000 && msIntoStep < 4000) return stepNow();
+    await sleep(300);
+  }
+}
+
+let passed = 0;
+const failures = [];
+function check(name, cond, extra = "") {
+  if (cond) {
+    passed += 1;
+    console.log(`  ok  ${name}`);
+  } else {
+    failures.push(`${name} ${extra}`);
+    console.log(`FAIL  ${name} ${extra}`);
+  }
+}
+
+const client = new pg.Client({ connectionString: dbUrl });
+await client.connect();
+const inserted = await client.query(
+  `insert into users (email, password_hash, full_name, role, facility_code, verified_at)
+   values ($1, $2, 'MFA Test Clinician', 'junior_doctor', 'PHC-LAG-001', now())
+   returning id`,
+  [email, passwordHash],
+);
+const userId = inserted.rows[0].id;
+
+const browser = await chromium.launch({
+  ...(browserChannel === "bundled" ? {} : { channel: browserChannel }),
+  headless: true,
+});
+const diagnostics = [];
+
+try {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  page.on("pageerror", (error) => diagnostics.push(`pageerror: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() !== "error") return;
+    const text = message.text();
+    if (/Failed to load resource: the server responded with a status of (401|429)/.test(text)) return;
+    diagnostics.push(`console.error: ${text}`);
+  });
+
+  async function loginCredentials() {
+    await page.goto(`${BASE}/login`, { waitUntil: "networkidle" });
+    await page.locator("#email").fill(email);
+    await page.locator("#password").fill(password);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  }
+  async function logout() {
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.waitForURL(`${BASE}/login`, { timeout: 15_000 });
+  }
+  async function gotoDashboardViaPassword() {
+    await loginCredentials();
+    await page.waitForURL(`${BASE}/`, { timeout: 15_000 });
+  }
+  async function submitMfaCode(code) {
+    await page.locator("#mfa-code").fill(code);
+    await page.getByRole("button", { name: /Verify & sign in/ }).click();
+  }
+
+  console.log("\n[1] Enroll MFA via Security page");
+  await gotoDashboardViaPassword();
+  await page.goto(`${BASE}/security`, { waitUntil: "networkidle" });
+  await page.getByText("Not enabled on this account.").waitFor();
+  check("security page shows MFA off", true);
+  await page.locator("#mfa-setup-password").fill(password);
+  await page.getByRole("button", { name: "Start setup", exact: true }).click();
+  const secretEl = page.getByTestId("mfa-secret");
+  await secretEl.waitFor();
+  const secret = (await secretEl.textContent()).replace(/\s+/g, "");
+  check("setup renders a base32 secret", /^[A-Z2-7]{32}$/.test(secret), `secret=${secret}`);
+  const enableStep = await waitForStableStep();
+  const enableCode = totpForStep(secret, enableStep);
+  await page.locator("#mfa-enable-code").fill(enableCode);
+  await page.getByRole("button", { name: /Verify & enable/ }).click();
+  const recoveryHeading = page.getByRole("heading", { name: "Save your recovery codes now" });
+  await recoveryHeading.waitFor();
+  const list = page.locator('section[aria-labelledby="recovery-codes-heading"] li');
+  const codesA = await list.allTextContents();
+  check("enable shows 10 recovery codes", codesA.length === 10, `count=${codesA.length}`);
+  await page.getByRole("button", { name: "I've saved these codes" }).click();
+  await page.getByText(/10 recovery codes remaining/).waitFor();
+  check("status shows MFA enabled with 10 codes", true);
+
+  console.log("\n[2] Logout, login with TOTP, replay protection, recovery code");
+  await logout();
+  const loginStep = await waitForFreshStep(enableStep);
+  const loginCode = totpForStep(secret, loginStep);
+  await loginCredentials();
+  await page.getByRole("heading", { name: "Confirm it's you" }).waitFor();
+  check("password login pauses for MFA challenge", page.url().endsWith("/login"));
+  await submitMfaCode("000000" === loginCode ? "111111" : "000000");
+  await page.getByText("Incorrect verification code.").waitFor();
+  check("wrong MFA code is rejected", true);
+  await submitMfaCode(loginCode);
+  await page.waitForURL(`${BASE}/`, { timeout: 15_000 });
+  check("valid TOTP code completes login", true);
+
+  await logout();
+  await loginCredentials();
+  await page.getByRole("heading", { name: "Confirm it's you" }).waitFor();
+  await submitMfaCode(loginCode);
+  await page.getByText(/already used/).waitFor();
+  check("replayed TOTP code is rejected", true);
+  await submitMfaCode(codesA[0]);
+  await page.waitForURL(`${BASE}/`, { timeout: 15_000 });
+  check("recovery code completes login", true);
+
+  console.log("\n[3] Regenerate recovery codes, recovery login, disable");
+  await page.goto(`${BASE}/security`, { waitUntil: "networkidle" });
+  await page.getByText(/9 recovery codes remaining/).waitFor();
+  check("recovery code count decremented", true);
+  await page.getByRole("button", { name: "Regenerate recovery codes" }).click();
+  await page.locator("#mfa-action-password").fill(password);
+  await page.locator("#mfa-action-code").fill(codesA[1]);
+  await page.getByRole("button", { name: "Regenerate codes", exact: true }).click();
+  await recoveryHeading.waitFor();
+  const codesB = await page.locator('section[aria-labelledby="recovery-codes-heading"] li').allTextContents();
+  check("regenerated 10 new recovery codes", codesB.length === 10, `count=${codesB.length}`);
+  check("new codes differ from old set", codesB.every((c) => !codesA.includes(c)));
+  await page.getByRole("button", { name: "I've saved these codes" }).click();
+  await page.getByText(/10 recovery codes remaining/).waitFor();
+
+  await logout();
+  await loginCredentials();
+  await page.getByRole("heading", { name: "Confirm it's you" }).waitFor();
+  await submitMfaCode(codesB[0]);
+  await page.waitForURL(`${BASE}/`, { timeout: 15_000 });
+  check("new recovery code completes login", true);
+
+  await page.goto(`${BASE}/security`, { waitUntil: "networkidle" });
+  await page.getByText(/9 recovery codes remaining/).waitFor();
+  await page.getByRole("button", { name: "Disable two-factor" }).click();
+  await page.locator("#mfa-action-password").fill(password);
+  await page.locator("#mfa-action-code").fill(codesB[1]);
+  await page.getByRole("button", { name: "Disable two-factor", exact: true }).click();
+  await page.getByText(/has been disabled/).waitFor();
+  await page.getByText("Not enabled on this account.").waitFor();
+  check("MFA can be disabled with password + code", true);
+
+  await logout();
+  await loginCredentials();
+  await page.waitForURL(`${BASE}/`, { timeout: 15_000 });
+  const mfaHeadingVisible = await page.getByRole("heading", { name: "Confirm it's you" }).isVisible().catch(() => false);
+  check("password-only login works after disabling MFA", !mfaHeadingVisible);
+
+  const audit = await client.query(
+    "select distinct event_type from audit_logs where actor_id = $1 order by event_type",
+    [userId],
+  );
+  const events = new Set(audit.rows.map((r) => r.event_type));
+  for (const expected of [
+    "mfa_setup_started",
+    "mfa_enabled",
+    "mfa_challenge_issued",
+    "mfa_failed",
+    "mfa_verified",
+    "clinician_login",
+    "mfa_backup_codes_regenerated",
+    "mfa_disabled",
+  ]) {
+    check(`audit event recorded: ${expected}`, events.has(expected));
+  }
+  const leftover = await client.query(
+    `select (select count(*) from user_mfa where user_id = $1) as mfa,
+            (select count(*) from mfa_backup_codes where user_id = $1) as codes,
+            (select count(*) from mfa_challenges where user_id = $1) as challenges`,
+    [userId],
+  );
+  const counts = leftover.rows[0];
+  check(
+    "MFA rows removed after disable",
+    Number(counts.mfa) === 0 && Number(counts.codes) === 0 && Number(counts.challenges) === 0,
+    JSON.stringify(counts),
+  );
+  check("no unexpected browser errors", diagnostics.length === 0, diagnostics.join(" | "));
+} finally {
+  await browser.close().catch(() => undefined);
+  await client.query("delete from users where id = $1", [userId]).catch(() => undefined);
+  await client.end().catch(() => undefined);
+}
+
+console.log(`\n=== MFA smoke summary: ${passed} passed, ${failures.length} failed ===`);
+if (failures.length > 0) {
+  process.exitCode = 1;
+}
