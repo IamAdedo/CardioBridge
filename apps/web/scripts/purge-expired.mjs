@@ -41,16 +41,22 @@ try {
 
   let purged = 0;
   for (const row of expired.rows) {
-    try {
-      await unlink(resolveStoragePath(row.redacted_image_path));
-    } catch (error) {
-      if (error.code !== "ENOENT") {
-        console.error(`Failed to delete image for case ${row.id}: ${error.message}`);
-        continue;
+    const usesDatabaseStorage = row.redacted_image_path.startsWith("db://");
+    if (!usesDatabaseStorage) {
+      try {
+        await unlink(resolveStoragePath(row.redacted_image_path));
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          console.error(`Failed to delete image for case ${row.id}: ${error.message}`);
+          continue;
+        }
       }
     }
     await client.query("begin");
     try {
+      if (usesDatabaseStorage) {
+        await client.query("delete from case_images where case_id = $1", [row.id]);
+      }
       // Concurrency-safe: only the purge that actually deletes the row writes the audit event.
       const deleted = await client.query("delete from cases where id = $1 returning id", [row.id]);
       if ((deleted.rowCount ?? 0) > 0) {

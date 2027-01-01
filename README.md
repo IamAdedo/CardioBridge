@@ -19,7 +19,7 @@ CardioBridge lets a facility clinician photograph or upload an ECG strip, **reda
 Additional guarantees:
 
 - **On-device redaction** — raw photos, PDF pages (first page rendered locally via `pdfjs-dist`), EXIF/GPS, original file names never leave the browser. A fresh `<canvas>` export re-encodes to WebP/PNG under **1.2 MB** with metadata stripped by construction.
-- **Encrypted at rest** — redacted images are stored as AES-256-GCM encrypted files behind `apps/web/src/lib/storage.ts`; a database row only stores the relative path.
+- **Encrypted at rest** — redacted images are stored as AES-256-GCM ciphertext behind `apps/web/src/lib/storage.ts` (filesystem volume by default, or `STORAGE_BACKEND=postgres` / `case_images` for serverless hosts); a database row only stores the storage path.
 - **Immutable, de-identified audit trail** — sign-off writes per-field `override_events` (Confirm / Adjust / Reject with AI value, clinician value, and reason) plus an append-only `audit_logs` table. SQL triggers reject any `UPDATE`/`DELETE`. Audit history survives retention purges because `case_id` is intentionally not a foreign key.
 - **Expiring links** — tokens are 256-bit random, returned once, and only their SHA-256 hash is stored. Default TTL **24 h**, configurable 1–168 h, revocable immediately.
 - **Retention purge** — `db:purge` deletes expired case rows and encrypted image files while logging `case_purged` in the audit trail (default 30 days), and clears expired sessions, MFA challenges, and rate-limit buckets.
@@ -68,7 +68,7 @@ The same Next.js server also renders the public read-only handoff page (`/handof
 ```
 apps/web/                 Next.js app (UI, API routes, public handoff, storage, PDF)
 services/inference/       FastAPI inference worker + pytest suite
-db/migrations/            SQL migrations (0001_init.sql, 0002_mfa.sql, 0003_rate_limits.sql)
+db/migrations/            SQL migrations (0001_init.sql, 0002_mfa.sql, 0003_rate_limits.sql, 0004_case_images.sql)
 fixtures/                 Synthetic ECG fixtures (normal, AF, STEMI, quality failures, EXIF examples)
 docs/prd.md               Product requirements
 docker-compose.yml        Postgres + inference + web stack
@@ -152,7 +152,8 @@ All variables live in `.env` (see `.env.example`):
 | `DATABASE_URL` | local Postgres URL | Runtime pooled connection string (Neon pooled URL in production) |
 | `DATABASE_URL_DIRECT` | falls back to `DATABASE_URL` | Migration/seed connection (Neon direct URL) |
 | `DATABASE_SSL` | auto | `false` for local Postgres, `true`/empty to auto-enable TLS for Neon |
-| `STORAGE_DIR` | `./.data/storage` (relative to `apps/web`) | Where encrypted redacted images are stored (use `/data/storage` in Docker) |
+| `STORAGE_BACKEND` | `filesystem` | `filesystem` stores encrypted files under `STORAGE_DIR`; `postgres` stores AES-256-GCM ciphertext in `case_images` (recommended for serverless hosts such as Vercel) |
+| `STORAGE_DIR` | `./.data/storage` (relative to `apps/web`) | Where encrypted redacted images are stored when `STORAGE_BACKEND=filesystem` (use `/data/storage` in Docker) |
 | `STORAGE_ENCRYPTION_KEY` | none (dev fallback only) | 32-byte AES-256-GCM key, base64 or 64-char hex — **required in production** |
 | `INFERENCE_URL` | `http://localhost:8000` | Inference worker base URL |
 | `INFERENCE_SHARED_SECRET` | dev placeholder | HMAC secret shared by web gateway and inference worker |
@@ -207,7 +208,7 @@ npm run test:web
 npm run test:inference
 ```
 
-- Web: **78 tests** across 9 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`) and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
+- Web: **82 tests** across 10 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage tests (`storage.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
 - Inference: **66 tests** (`services/inference/tests/`).
 
 Redaction-aware inference: the client burns black redaction bars into the image before upload. The quality gate and ECG trace extractor explicitly mask those thick solid-black blocks, so headers/footers do not trigger a false border-clipping failure, skew the blur/glare metrics, or get mistaken for the rhythm strip. Thin waveform lines touching the edge still fail clipping (`test_client_redaction_boxes_do_not_trigger_false_border_clipping`, `test_redaction_boxes_do_not_mask_real_border_clipping`, `test_thin_black_border_line_still_counts_as_clipping`).
@@ -229,7 +230,7 @@ npm run test:mfa
 
 Covers **31 checks**: TOTP enrollment, recovery-code issuance, password step pausing for MFA, bad-code rejection, TOTP login, replay rejection, recovery-code login, code-count decrement, recovery-code regeneration, disable with password + code, password-only login after disable, audits, row cleanup, and shared Postgres rate-limit buckets (8 failures -> `429` + `Retry-After`, persisted counters, concurrent atomic increments). Override `BROWSER_TEST_BASE_URL`, `DATABASE_URL`, or `PLAYWRIGHT_CHANNEL` via env.
 
-CI (`.github/workflows/ci.yml`) runs four jobs on push/PR: inference pytest; web Vitest + typecheck + production build + Postgres migration/seed; the real-browser E2E against a bare Postgres + inference + web stack; and the Docker Compose stack built from the production images, asserting entrypoint migrations (`0001`, `0002`, `0003`)/seed/purge output before the same 45-check browser smoke and 31-check MFA smoke run against port 3000 (all with bundled Chromium).
+CI (`.github/workflows/ci.yml`) runs four jobs on push/PR: inference pytest; web Vitest + typecheck + production build + Postgres migration/seed; the real-browser E2E against a bare Postgres + inference + web stack; and the Docker Compose stack built from the production images, asserting entrypoint migrations (`0001`–`0004`)/seed/purge output before the same 45-check browser smoke and 31-check MFA smoke run against port 3000 (all with bundled Chromium).
 
 Verified against Neon managed Postgres (PG 17, eu-central-1): migrations + seed via direct URL, runtime via pooled URL with TLS, all unit suites and the browser smoke flow green. Docker Compose (Postgres 16 + inference + standalone web image, entrypoint migrations/seed/retention purge) also builds and passes the full 45-check browser smoke locally and in CI.
 
@@ -286,5 +287,5 @@ Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation
 
 - Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC, facility admin console, or self-service password reset yet — add those before a public deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
 - The inference worker is a classical signal-processing pipeline tuned for clean synthetic strips; it is decision support, not a validated diagnostic model.
-- Encrypted image storage is a local filesystem volume; swap in object storage with the same interface for multi-instance deployments.
+- Encrypted image storage defaults to a local filesystem volume; set `STORAGE_BACKEND=postgres` (migration `0004_case_images.sql`) to keep AES-256-GCM ciphertext in the database across serverless/multi-instance deployments, or swap in object storage behind the same `storage.ts` interface.
 - The Docker entrypoint schedules retention purge automatically (`PURGE_INTERVAL_SECONDS`, default daily). For non-Docker deployments schedule `npm run db:purge` with cron or your platform's job runner; the script is concurrency-safe and only writes `case_purged` events for rows it actually deletes.

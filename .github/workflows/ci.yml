@@ -192,9 +192,10 @@ jobs:
           done
           logs="$(docker compose logs --no-color web 2>&1)"
           printf '%s\n' "$logs"
-          printf '%s\n' "$logs" | grep -q "Applied 3 migration(s)"
+          printf '%s\n' "$logs" | grep -q "Applied 4 migration(s)"
           printf '%s\n' "$logs" | grep -q "0002_mfa.sql"
           printf '%s\n' "$logs" | grep -q "0003_rate_limits.sql"
+          printf '%s\n' "$logs" | grep -q "0004_case_images.sql"
           printf '%s\n' "$logs" | grep -q "Seeded clinician"
           printf '%s\n' "$logs" | grep -q "retention purge scheduled"
           printf '%s\n' "$logs" | grep -q "Purged "

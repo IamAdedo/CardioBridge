@@ -1,9 +1,26 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { query } from "./db";
 
 const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
+const DATABASE_PATH_PREFIX = "db://";
+const DATABASE_PATH_PATTERN = /^db:\/\/cases\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.enc$/i;
+
+export function usesDatabaseStorage(): boolean {
+  return (process.env.STORAGE_BACKEND ?? "").trim().toLowerCase() === "postgres";
+}
+
+export function isDatabaseStoragePath(relativePath: string): boolean {
+  return relativePath.startsWith(DATABASE_PATH_PREFIX);
+}
+
+function caseIdFromDatabasePath(relativePath: string): string {
+  const match = DATABASE_PATH_PATTERN.exec(relativePath);
+  if (!match) throw new Error("Invalid storage path.");
+  return match[1];
+}
 
 function getStorageRoot(): string {
   const configured = process.env.STORAGE_DIR;
@@ -59,6 +76,16 @@ function resolveSafePath(relativePath: string): string {
 }
 
 export async function storeEncryptedImage(caseId: string, bytes: Buffer): Promise<string> {
+  if (usesDatabaseStorage()) {
+    const relativePath = `${DATABASE_PATH_PREFIX}cases/${caseId}.enc`;
+    if (!DATABASE_PATH_PATTERN.test(relativePath)) throw new Error("Invalid storage path.");
+    await query(
+      `insert into case_images (case_id, ciphertext) values ($1, $2)
+       on conflict (case_id) do update set ciphertext = excluded.ciphertext`,
+      [caseId, encryptBuffer(bytes)],
+    );
+    return relativePath;
+  }
   const relativePath = path.posix.join("cases", `${caseId}.enc`);
   const target = resolveSafePath(relativePath);
   await mkdir(path.dirname(target), { recursive: true });
@@ -67,12 +94,27 @@ export async function storeEncryptedImage(caseId: string, bytes: Buffer): Promis
 }
 
 export async function readEncryptedImage(relativePath: string): Promise<Buffer> {
+  if (isDatabaseStoragePath(relativePath)) {
+    const caseId = caseIdFromDatabasePath(relativePath);
+    const result = await query<{ ciphertext: Buffer }>(
+      "select ciphertext from case_images where case_id = $1",
+      [caseId],
+    );
+    const row = result.rows[0];
+    if (!row) throw new Error("Stored image not found.");
+    return decryptBuffer(row.ciphertext);
+  }
   const target = resolveSafePath(relativePath);
   const payload = await readFile(target);
   return decryptBuffer(payload);
 }
 
 export async function deleteEncryptedImage(relativePath: string): Promise<void> {
+  if (isDatabaseStoragePath(relativePath)) {
+    const caseId = caseIdFromDatabasePath(relativePath);
+    await query("delete from case_images where case_id = $1", [caseId]);
+    return;
+  }
   const target = resolveSafePath(relativePath);
   try {
     await unlink(target);
