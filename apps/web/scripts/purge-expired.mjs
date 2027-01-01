@@ -51,14 +51,17 @@ try {
     }
     await client.query("begin");
     try {
-      await client.query("delete from cases where id = $1", [row.id]);
-      await client.query(
-        `insert into audit_logs (case_id, actor_id, event_type, metadata)
-         values ($1, null, 'case_purged', $2::jsonb)`,
-        [row.id, JSON.stringify({ reason: "retention_policy", retention_days: retentionDays })],
-      );
+      // Concurrency-safe: only the purge that actually deletes the row writes the audit event.
+      const deleted = await client.query("delete from cases where id = $1 returning id", [row.id]);
+      if ((deleted.rowCount ?? 0) > 0) {
+        await client.query(
+          `insert into audit_logs (case_id, actor_id, event_type, metadata)
+           values ($1, null, 'case_purged', $2::jsonb)`,
+          [row.id, JSON.stringify({ reason: "retention_policy", retention_days: retentionDays })],
+        );
+        purged += 1;
+      }
       await client.query("commit");
-      purged += 1;
     } catch (error) {
       await client.query("rollback");
       console.error(`Failed to purge case ${row.id}: ${error.message}`);
