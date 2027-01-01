@@ -13,12 +13,12 @@ import {
   recordMfaChallengeFailure,
   verifySecondFactor,
 } from "@/lib/mfa-server";
+import { clientIpFromRequest } from "@/lib/rate-limit";
 import {
-  clientIpFromRequest,
   peekRateLimit,
   recordRateLimitFailure,
   resetRateLimit,
-} from "@/lib/rate-limit";
+} from "@/lib/rate-limit-store";
 import type { SessionUser } from "@/lib/types";
 
 interface VerifyBody {
@@ -46,8 +46,10 @@ export async function POST(request: Request) {
     }
 
     const accountKey = `mfa:account:${challenge.userId}`;
-    const ipStatus = peekRateLimit(ipKey, IP_POLICY);
-    const accountStatus = peekRateLimit(accountKey, ACCOUNT_POLICY);
+    const [ipStatus, accountStatus] = await Promise.all([
+      peekRateLimit(ipKey, IP_POLICY),
+      peekRateLimit(accountKey, ACCOUNT_POLICY),
+    ]);
     if (!ipStatus.allowed || !accountStatus.allowed) {
       const retryAfter = Math.max(ipStatus.retryAfterSeconds, accountStatus.retryAfterSeconds, 1);
       await writeAudit(null, challenge.userId, null, "login_rate_limited", {
@@ -72,8 +74,10 @@ export async function POST(request: Request) {
     const result = await verifySecondFactor(challenge.userId, code);
     if (!result.ok) {
       const attempts = await recordMfaChallengeFailure(challenge.id);
-      recordRateLimitFailure(ipKey, IP_POLICY);
-      recordRateLimitFailure(accountKey, ACCOUNT_POLICY);
+      await Promise.all([
+        recordRateLimitFailure(ipKey, IP_POLICY),
+        recordRateLimitFailure(accountKey, ACCOUNT_POLICY),
+      ]);
       if (attempts >= MAX_MFA_CHALLENGE_ATTEMPTS) {
         await consumeMfaChallenge(challenge.id).catch(() => undefined);
       }
@@ -101,8 +105,7 @@ export async function POST(request: Request) {
       return jsonError(401, "mfa_challenge_invalid", "Verification session expired. Sign in again.");
     }
 
-    resetRateLimit(accountKey);
-    resetRateLimit(ipKey);
+    await Promise.all([resetRateLimit(accountKey), resetRateLimit(ipKey)]);
     const session = await createSession(row.id);
     await setSessionCookie(session.token, session.expiresAt);
     await writeAudit(null, row.id, null, "mfa_verified", { method: result.method });

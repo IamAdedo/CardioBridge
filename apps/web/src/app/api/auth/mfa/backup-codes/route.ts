@@ -36,7 +36,7 @@ export async function POST(request: Request) {
   try {
     const hash = await getUserPasswordHash(user.id);
     if (!hash || !verifyPassword(body.password, hash)) {
-      recordMfaManagementFailure(context);
+      await recordMfaManagementFailure(context);
       await writeAudit(null, user.id, null, "mfa_backup_codes_failed", { reason: "invalid_credentials" });
       return jsonError(401, "invalid_credentials", "Incorrect password.");
     }
@@ -44,10 +44,10 @@ export async function POST(request: Request) {
     const result = await verifySecondFactor(user.id, body.code);
     if (!result.ok) {
       if (result.reason === "no_mfa") {
-        resetMfaManagementLimit(context);
+        await resetMfaManagementLimit(context);
         return jsonError(409, "mfa_not_enabled", "Two-factor authentication is not enabled.");
       }
-      recordMfaManagementFailure(context);
+      await recordMfaManagementFailure(context);
       await writeAudit(null, user.id, null, "mfa_backup_codes_failed", { reason: result.reason });
       if (result.reason === "replayed") {
         return jsonError(
@@ -60,7 +60,7 @@ export async function POST(request: Request) {
     }
 
     const backupCodes = await regenerateBackupCodes(user.id);
-    resetMfaManagementLimit(context);
+    await resetMfaManagementLimit(context);
     await writeAudit(null, user.id, null, "mfa_backup_codes_regenerated", {
       count: backupCodes.length,
       method: result.method,

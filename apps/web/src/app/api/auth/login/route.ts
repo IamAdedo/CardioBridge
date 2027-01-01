@@ -9,12 +9,8 @@ import {
 } from "@/lib/mfa-config";
 import { createMfaChallenge, getMfaStatus } from "@/lib/mfa-server";
 import { sha256Hex } from "@/lib/privacy-server";
-import {
-  clientIpFromRequest,
-  peekRateLimit,
-  recordRateLimitFailure,
-  resetRateLimit,
-} from "@/lib/rate-limit";
+import { clientIpFromRequest } from "@/lib/rate-limit";
+import { peekRateLimit, recordRateLimitFailure, resetRateLimit } from "@/lib/rate-limit-store";
 import type { SessionUser } from "@/lib/types";
 
 interface LoginBody {
@@ -35,24 +31,27 @@ export async function POST(request: Request) {
 
   const ipKey = `login:ip:${clientIpFromRequest(request)}`;
   const accountKey = `login:account:${sha256Hex(email)}`;
-  const ipStatus = peekRateLimit(ipKey, LOGIN_IP_POLICY);
-  const accountStatus = peekRateLimit(accountKey, LOGIN_ACCOUNT_POLICY);
-  if (!ipStatus.allowed || !accountStatus.allowed) {
-    const retryAfter = Math.max(ipStatus.retryAfterSeconds, accountStatus.retryAfterSeconds, 1);
-    await writeAudit(null, null, null, "login_rate_limited", {
-      scope: !accountStatus.allowed ? "account" : "ip",
-      retry_after_seconds: retryAfter,
-    }).catch(() => undefined);
-    return jsonError(
-      429,
-      "rate_limited",
-      `Too many failed sign-in attempts. Try again in ${retryAfter} seconds.`,
-      undefined,
-      { "Retry-After": String(retryAfter) },
-    );
-  }
 
   try {
+    const [ipStatus, accountStatus] = await Promise.all([
+      peekRateLimit(ipKey, LOGIN_IP_POLICY),
+      peekRateLimit(accountKey, LOGIN_ACCOUNT_POLICY),
+    ]);
+    if (!ipStatus.allowed || !accountStatus.allowed) {
+      const retryAfter = Math.max(ipStatus.retryAfterSeconds, accountStatus.retryAfterSeconds, 1);
+      await writeAudit(null, null, null, "login_rate_limited", {
+        scope: !accountStatus.allowed ? "account" : "ip",
+        retry_after_seconds: retryAfter,
+      }).catch(() => undefined);
+      return jsonError(
+        429,
+        "rate_limited",
+        `Too many failed sign-in attempts. Try again in ${retryAfter} seconds.`,
+        undefined,
+        { "Retry-After": String(retryAfter) },
+      );
+    }
+
     const result = await query<{
       id: string;
       email: string;
@@ -68,13 +67,15 @@ export async function POST(request: Request) {
     );
     const row = result.rows[0];
     if (!row || !verifyPassword(password, row.password_hash)) {
-      recordRateLimitFailure(ipKey, LOGIN_IP_POLICY);
-      recordRateLimitFailure(accountKey, LOGIN_ACCOUNT_POLICY);
+      await Promise.all([
+        recordRateLimitFailure(ipKey, LOGIN_IP_POLICY),
+        recordRateLimitFailure(accountKey, LOGIN_ACCOUNT_POLICY),
+      ]);
       await writeAudit(null, null, null, "login_failed", { email_domain: email.split("@")[1] ?? "unknown" });
       return jsonError(401, "invalid_credentials", "Incorrect email or password.");
     }
 
-    resetRateLimit(accountKey);
+    await resetRateLimit(accountKey);
 
     const mfaStatus = await getMfaStatus(row.id);
     if (mfaStatus.enabled) {

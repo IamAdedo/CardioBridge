@@ -1,66 +1,61 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
-  clearRateLimits,
   clientIpFromRequest,
-  peekRateLimit,
-  recordRateLimitFailure,
-  resetRateLimit,
+  computeRateLimitStatus,
+  normalizePolicy,
 } from "@/lib/rate-limit";
 
 const POLICY = { limit: 3, windowMs: 60_000 };
 const T0 = 1_700_000_000_000;
 
-describe("rate limiter", () => {
-  beforeEach(() => {
-    clearRateLimits();
-  });
-
+describe("rate limiter window math", () => {
   it("allows attempts until the failure limit is reached", () => {
-    expect(peekRateLimit("key", POLICY, T0)).toMatchObject({ allowed: true, remaining: 3 });
-
-    expect(recordRateLimitFailure("key", POLICY, T0)).toMatchObject({ allowed: true, remaining: 2 });
-    expect(recordRateLimitFailure("key", POLICY, T0 + 1)).toMatchObject({ allowed: true, remaining: 1 });
-    expect(recordRateLimitFailure("key", POLICY, T0 + 2)).toMatchObject({
-      allowed: false,
-      remaining: 0,
-      retryAfterSeconds: 60,
+    expect(computeRateLimitStatus(null, POLICY, T0)).toMatchObject({
+      allowed: true,
+      remaining: 3,
+      resetAt: T0 + 60_000,
     });
-
-    const blocked = peekRateLimit("key", POLICY, T0 + 2);
-    expect(blocked.allowed).toBe(false);
-    expect(blocked.retryAfterSeconds).toBe(60);
-    expect(blocked.resetAt).toBe(T0 + 60_000);
-  });
-
-  it("keeps keys isolated", () => {
-    recordRateLimitFailure("account-a", { limit: 1, windowMs: 60_000 }, T0);
-    expect(peekRateLimit("account-a", { limit: 1, windowMs: 60_000 }, T0).allowed).toBe(false);
-    expect(peekRateLimit("account-b", { limit: 1, windowMs: 60_000 }, T0).allowed).toBe(true);
-  });
-
-  it("resets after the window expires", () => {
-    recordRateLimitFailure("key", { limit: 1, windowMs: 60_000 }, T0);
-    expect(peekRateLimit("key", { limit: 1, windowMs: 60_000 }, T0 + 59_999).allowed).toBe(false);
-    expect(peekRateLimit("key", { limit: 1, windowMs: 60_000 }, T0 + 60_000)).toMatchObject({
+    expect(computeRateLimitStatus({ count: 1, resetAt: T0 + 60_000 }, POLICY, T0)).toMatchObject({
+      allowed: true,
+      remaining: 2,
+      resetAt: T0 + 60_000,
+    });
+    expect(computeRateLimitStatus({ count: 2, resetAt: T0 + 60_000 }, POLICY, T0)).toMatchObject({
       allowed: true,
       remaining: 1,
     });
-    expect(recordRateLimitFailure("key", { limit: 1, windowMs: 60_000 }, T0 + 60_000)).toMatchObject({
+    expect(computeRateLimitStatus({ count: 3, resetAt: T0 + 60_000 }, POLICY, T0)).toMatchObject({
       allowed: false,
       remaining: 0,
+      retryAfterSeconds: 60,
+      resetAt: T0 + 60_000,
     });
   });
 
-  it("clears a key on successful sign-in without touching other keys", () => {
-    recordRateLimitFailure("account", POLICY, T0);
-    recordRateLimitFailure("other", POLICY, T0);
-    resetRateLimit("account");
-    expect(peekRateLimit("account", POLICY, T0).remaining).toBe(3);
-    expect(peekRateLimit("other", POLICY, T0).remaining).toBe(2);
+  it("rounds Retry-After up to whole seconds", () => {
+    expect(
+      computeRateLimitStatus({ count: 3, resetAt: T0 + 59_001 }, POLICY, T0).retryAfterSeconds,
+    ).toBe(60);
+    expect(
+      computeRateLimitStatus({ count: 3, resetAt: T0 + 1 }, POLICY, T0).retryAfterSeconds,
+    ).toBe(1);
+  });
+
+  it("treats a missing or expired window as empty", () => {
+    expect(computeRateLimitStatus({ count: 3, resetAt: T0 }, POLICY, T0)).toMatchObject({
+      allowed: true,
+      remaining: 3,
+      resetAt: T0 + 60_000,
+    });
+    expect(computeRateLimitStatus({ count: 3, resetAt: T0 - 1 }, POLICY, T0)).toMatchObject({
+      allowed: true,
+      remaining: 3,
+    });
   });
 
   it("normalizes invalid limits and windows defensively", () => {
-    expect(peekRateLimit("key", { limit: 0, windowMs: 10 }, T0)).toMatchObject({
+    expect(normalizePolicy({ limit: 0, windowMs: 10 })).toEqual({ limit: 1, windowMs: 1000 });
+    expect(computeRateLimitStatus(null, { limit: 0, windowMs: 10 }, T0)).toMatchObject({
       allowed: true,
       remaining: 1,
       resetAt: T0 + 1000,

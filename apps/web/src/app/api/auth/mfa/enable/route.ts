@@ -35,15 +35,15 @@ export async function POST(request: Request) {
         return jsonError(400, "mfa_not_started", "Start two-factor setup before confirming a code.");
       }
       if (result.reason === "already_enabled") {
-        resetMfaManagementLimit(context);
+        await resetMfaManagementLimit(context);
         return jsonError(409, "mfa_already_enabled", "Two-factor authentication is already enabled.");
       }
-      recordMfaManagementFailure(context);
+      await recordMfaManagementFailure(context);
       await writeAudit(null, user.id, null, "mfa_enable_failed", { reason: "invalid_code" });
       return jsonError(400, "invalid_code", "Incorrect verification code.");
     }
 
-    resetMfaManagementLimit(context);
+    await resetMfaManagementLimit(context);
     await writeAudit(null, user.id, null, "mfa_enabled", {
       method: "totp",
       backup_codes: result.backupCodes.length,

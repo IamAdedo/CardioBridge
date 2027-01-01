@@ -1,5 +1,5 @@
 // Real-browser smoke test for TOTP enrollment, challenge login, replay protection,
-// recovery codes, regeneration and disable.
+// recovery codes, regeneration, disable, and Postgres-backed auth rate limits.
 //
 // Prerequisites: web + database running (same stack as browser-smoke.mjs). Creates a
 // temporary clinician directly in Postgres, drives the UI, then removes the user.
@@ -9,7 +9,7 @@
 //
 // Uses installed Chrome by default; set PLAYWRIGHT_CHANNEL=bundled in CI.
 
-import { createHmac, randomBytes, scryptSync } from "node:crypto";
+import { createHash, createHmac, randomBytes, scryptSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,6 +116,7 @@ const browser = await chromium.launch({
   headless: true,
 });
 const diagnostics = [];
+const rateLimitKeys = [];
 
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
@@ -264,8 +265,95 @@ try {
     JSON.stringify(counts),
   );
   check("no unexpected browser errors", diagnostics.length === 0, diagnostics.join(" | "));
+
+  console.log("\n[4] Shared Postgres rate-limit buckets");
+  const suffix = `${Date.now()}-${randomBytes(3).toString("hex")}`;
+  const rlEmail = `ratelimit-${suffix}@cardiobridge.local`;
+  const rlIp = `203.0.113.${randomBytes(1)[0] || 1}`;
+  const rlAccountKey = `login:account:${createHash("sha256").update(rlEmail).digest("hex")}`;
+  const rlIpKey = `login:ip:${rlIp}`;
+  rateLimitKeys.push(rlAccountKey, rlIpKey);
+  const auditSince = new Date(Date.now() - 1_000);
+  async function apiLogin(targetEmail, targetIp, targetPassword) {
+    return fetch(`${BASE}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": targetIp },
+      body: JSON.stringify({ email: targetEmail, password: targetPassword }),
+    });
+  }
+
+  const failedStatuses = [];
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const response = await apiLogin(rlEmail, rlIp, "wrong-password");
+    failedStatuses.push(response.status);
+  }
+  check(
+    "eight wrong credentials return 401",
+    failedStatuses.every((status) => status === 401),
+    JSON.stringify(failedStatuses),
+  );
+  const blocked = await apiLogin(rlEmail, rlIp, "wrong-password");
+  const retryAfter = Number(blocked.headers.get("retry-after"));
+  check(
+    "ninth attempt returns 429 with Retry-After",
+    blocked.status === 429 && retryAfter > 0,
+    `status=${blocked.status} retryAfter=${blocked.headers.get("retry-after")}`,
+  );
+  const stored = await client.query(
+    "select key, failure_count from rate_limit_buckets where key = any($1::text[])",
+    [[rlAccountKey, rlIpKey]],
+  );
+  const countsByKey = new Map(stored.rows.map((row) => [row.key, Number(row.failure_count)]));
+  check(
+    "account bucket persists 8 failures in Postgres",
+    countsByKey.get(rlAccountKey) === 8,
+    JSON.stringify(countsByKey),
+  );
+  check(
+    "IP bucket persists 8 failures in Postgres",
+    countsByKey.get(rlIpKey) === 8,
+    JSON.stringify(countsByKey),
+  );
+  const limitedAudit = await client.query(
+    `select count(*)::int as count
+       from audit_logs
+      where event_type = 'login_rate_limited'
+        and metadata->>'scope' = 'account'
+        and created_at >= $1`,
+    [auditSince],
+  );
+  check(
+    "login_rate_limited audit recorded",
+    Number(limitedAudit.rows[0].count) > 0,
+    JSON.stringify(limitedAudit.rows[0]),
+  );
+
+  const concurrentEmail = `ratelimit-concurrent-${suffix}@cardiobridge.local`;
+  const concurrentIp = `198.51.100.${randomBytes(1)[0] || 1}`;
+  const concurrentAccountKey = `login:account:${createHash("sha256").update(concurrentEmail).digest("hex")}`;
+  const concurrentIpKey = `login:ip:${concurrentIp}`;
+  rateLimitKeys.push(concurrentAccountKey, concurrentIpKey);
+  const concurrentResponses = await Promise.all(
+    Array.from({ length: 4 }, () => apiLogin(concurrentEmail, concurrentIp, "wrong-password")),
+  );
+  await Promise.all(concurrentResponses.map((response) => response.arrayBuffer()));
+  const concurrentRow = await client.query(
+    "select failure_count from rate_limit_buckets where key = $1",
+    [concurrentAccountKey],
+  );
+  check(
+    "concurrent failures increment atomically",
+    concurrentResponses.every((response) => response.status === 401) &&
+      Number(concurrentRow.rows[0]?.failure_count) === 4,
+    `statuses=${JSON.stringify(concurrentResponses.map((r) => r.status))} count=${concurrentRow.rows[0]?.failure_count}`,
+  );
 } finally {
   await browser.close().catch(() => undefined);
+  if (rateLimitKeys.length > 0) {
+    await client
+      .query("delete from rate_limit_buckets where key = any($1::text[])", [rateLimitKeys])
+      .catch(() => undefined);
+  }
   await client.query("delete from users where id = $1", [userId]).catch(() => undefined);
   await client.end().catch(() => undefined);
 }

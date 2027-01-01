@@ -2,7 +2,12 @@ import type { NextResponse } from "next/server";
 import { writeAudit } from "./cases";
 import { jsonError } from "./http";
 import { AUTH_ACCOUNT_POLICY, AUTH_IP_POLICY } from "./mfa-config";
-import { clientIpFromRequest, peekRateLimit, recordRateLimitFailure, resetRateLimit } from "./rate-limit";
+import { clientIpFromRequest } from "./rate-limit";
+import {
+  peekRateLimit,
+  recordRateLimitFailure,
+  resetRateLimit,
+} from "./rate-limit-store";
 
 export interface MfaRateLimitContext {
   ipKey: string;
@@ -17,8 +22,10 @@ export async function beginMfaManagement(
   const ipKey = `${stage}:ip:${clientIpFromRequest(request)}`;
   const accountKey = `${stage}:account:${userId}`;
   const context = { ipKey, accountKey };
-  const ipStatus = peekRateLimit(ipKey, AUTH_IP_POLICY);
-  const accountStatus = peekRateLimit(accountKey, AUTH_ACCOUNT_POLICY);
+  const [ipStatus, accountStatus] = await Promise.all([
+    peekRateLimit(ipKey, AUTH_IP_POLICY),
+    peekRateLimit(accountKey, AUTH_ACCOUNT_POLICY),
+  ]);
   if (ipStatus.allowed && accountStatus.allowed) return { blocked: null, context };
 
   const retryAfter = Math.max(ipStatus.retryAfterSeconds, accountStatus.retryAfterSeconds, 1);
@@ -39,12 +46,13 @@ export async function beginMfaManagement(
   };
 }
 
-export function recordMfaManagementFailure(context: MfaRateLimitContext): void {
-  recordRateLimitFailure(context.ipKey, AUTH_IP_POLICY);
-  recordRateLimitFailure(context.accountKey, AUTH_ACCOUNT_POLICY);
+export async function recordMfaManagementFailure(context: MfaRateLimitContext): Promise<void> {
+  await Promise.all([
+    recordRateLimitFailure(context.ipKey, AUTH_IP_POLICY),
+    recordRateLimitFailure(context.accountKey, AUTH_ACCOUNT_POLICY),
+  ]);
 }
 
-export function resetMfaManagementLimit(context: MfaRateLimitContext): void {
-  resetRateLimit(context.ipKey);
-  resetRateLimit(context.accountKey);
+export async function resetMfaManagementLimit(context: MfaRateLimitContext): Promise<void> {
+  await Promise.all([resetRateLimit(context.ipKey), resetRateLimit(context.accountKey)]);
 }

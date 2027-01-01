@@ -74,9 +74,11 @@ try {
       where expires_at <= now()
          or (consumed_at is not null and consumed_at <= now() - interval '1 day')`,
   );
+  const rateLimits = await client.query("delete from rate_limit_buckets where reset_at <= now()");
   console.log(
     `Purged ${purged} expired case(s) (retention ${retentionDays} days), ` +
-      `${sessions.rowCount ?? 0} expired session(s) and ${challenges.rowCount ?? 0} expired MFA challenge(s).`,
+      `${sessions.rowCount ?? 0} expired session(s), ${challenges.rowCount ?? 0} expired MFA challenge(s) ` +
+      `and ${rateLimits.rowCount ?? 0} expired rate-limit bucket(s).`,
   );
 } finally {
   await client.end();

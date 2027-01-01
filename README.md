@@ -22,7 +22,7 @@ Additional guarantees:
 - **Encrypted at rest** — redacted images are stored as AES-256-GCM encrypted files behind `apps/web/src/lib/storage.ts`; a database row only stores the relative path.
 - **Immutable, de-identified audit trail** — sign-off writes per-field `override_events` (Confirm / Adjust / Reject with AI value, clinician value, and reason) plus an append-only `audit_logs` table. SQL triggers reject any `UPDATE`/`DELETE`. Audit history survives retention purges because `case_id` is intentionally not a foreign key.
 - **Expiring links** — tokens are 256-bit random, returned once, and only their SHA-256 hash is stored. Default TTL **24 h**, configurable 1–168 h, revocable immediately.
-- **Retention purge** — `db:purge` deletes expired case rows and encrypted image files while logging `case_purged` in the audit trail (default 30 days).
+- **Retention purge** — `db:purge` deletes expired case rows and encrypted image files while logging `case_purged` in the audit trail (default 30 days), and clears expired sessions, MFA challenges, and rate-limit buckets.
 - **Two-factor authentication** — optional TOTP for every clinician account (enroll from **Security**). TOTP secrets are encrypted at rest with `STORAGE_ENCRYPTION_KEY`, recovery codes are stored as SHA-256 hashes and single-use, sign-in challenges are short-lived hashed tokens, and accepted time-steps are tracked to block code replay. Enrollment, challenge, failure, verification, recovery-code regeneration, and disable events are audited.
 
 ---
@@ -68,7 +68,7 @@ The same Next.js server also renders the public read-only handoff page (`/handof
 ```
 apps/web/                 Next.js app (UI, API routes, public handoff, storage, PDF)
 services/inference/       FastAPI inference worker + pytest suite
-db/migrations/            SQL migrations (0001_init.sql, 0002_mfa.sql)
+db/migrations/            SQL migrations (0001_init.sql, 0002_mfa.sql, 0003_rate_limits.sql)
 fixtures/                 Synthetic ECG fixtures (normal, AF, STEMI, quality failures, EXIF examples)
 docs/prd.md               Product requirements
 docker-compose.yml        Postgres + inference + web stack
@@ -207,7 +207,7 @@ npm run test:web
 npm run test:inference
 ```
 
-- Web: **75 tests** across 8 files (`apps/web/tests/`). Includes brute-force protection tests (`rate-limit.test.ts`) and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
+- Web: **78 tests** across 9 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`) and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
 - Inference: **66 tests** (`services/inference/tests/`).
 
 Redaction-aware inference: the client burns black redaction bars into the image before upload. The quality gate and ECG trace extractor explicitly mask those thick solid-black blocks, so headers/footers do not trigger a false border-clipping failure, skew the blur/glare metrics, or get mistaken for the rhythm strip. Thin waveform lines touching the edge still fail clipping (`test_client_redaction_boxes_do_not_trigger_false_border_clipping`, `test_redaction_boxes_do_not_mask_real_border_clipping`, `test_thin_black_border_line_still_counts_as_clipping`).
@@ -227,9 +227,9 @@ MFA browser smoke (creates a temporary clinician in the configured database, dri
 npm run test:mfa
 ```
 
-Covers **25 checks**: TOTP enrollment, recovery-code issuance, password step pausing for MFA, bad-code rejection, TOTP login, replay rejection, recovery-code login, code-count decrement, recovery-code regeneration, disable with password + code, password-only login after disable, audits, and row cleanup. Override `BROWSER_TEST_BASE_URL`, `DATABASE_URL`, or `PLAYWRIGHT_CHANNEL` via env.
+Covers **31 checks**: TOTP enrollment, recovery-code issuance, password step pausing for MFA, bad-code rejection, TOTP login, replay rejection, recovery-code login, code-count decrement, recovery-code regeneration, disable with password + code, password-only login after disable, audits, row cleanup, and shared Postgres rate-limit buckets (8 failures -> `429` + `Retry-After`, persisted counters, concurrent atomic increments). Override `BROWSER_TEST_BASE_URL`, `DATABASE_URL`, or `PLAYWRIGHT_CHANNEL` via env.
 
-CI (`.github/workflows/ci.yml`) runs four jobs on push/PR: inference pytest; web Vitest + typecheck + production build + Postgres migration/seed; the real-browser E2E against a bare Postgres + inference + web stack; and the Docker Compose stack built from the production images, asserting entrypoint migrations (`0001`, `0002`)/seed/purge output before the same 45-check browser smoke and 25-check MFA smoke run against port 3000 (all with bundled Chromium).
+CI (`.github/workflows/ci.yml`) runs four jobs on push/PR: inference pytest; web Vitest + typecheck + production build + Postgres migration/seed; the real-browser E2E against a bare Postgres + inference + web stack; and the Docker Compose stack built from the production images, asserting entrypoint migrations (`0001`, `0002`, `0003`)/seed/purge output before the same 45-check browser smoke and 31-check MFA smoke run against port 3000 (all with bundled Chromium).
 
 Verified against Neon managed Postgres (PG 17, eu-central-1): migrations + seed via direct URL, runtime via pooled URL with TLS, all unit suites and the browser smoke flow green. Docker Compose (Postgres 16 + inference + standalone web image, entrypoint migrations/seed/retention purge) also builds and passes the full 45-check browser smoke locally and in CI.
 
@@ -276,7 +276,7 @@ Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation
 - **Zero-PII boundary:** only freshly re-encoded redacted images cross the boundary; the original file, file name, EXIF/GPS, and camera timestamps stay in the browser tab.
 - **Container validation** at the inference worker is a whitelist: PNG chunks limited to `IHDR/PLTE/IDAT/IEND/sRGB/gAMA/cHRM/pHYs/bKGD/tRNS/iCCP`; WebP chunks limited to `VP8 /VP8L/VP8X/ALPH/ANIM/ANMF/ICCP`. Anything else (`eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`, private chunks) is rejected before decoding.
 - **Proof binding:** `X-Redaction-Proof = HMAC_SHA256(INFERENCE_SHARED_SECRET, sha256(image_bytes) + ":" + redaction_confirmed_at)`. The inference worker verifies it independently; the web gateway also rejects missing/stale/future attestations before forwarding.
-- **Auth:** passwords are `scrypt` hashes with per-user salts; sessions are random 256-bit tokens stored only as SHA-256 hashes; cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS origins. Optional TOTP MFA uses AES-256-GCM encrypted secrets, SHA-256 hashed single-use recovery codes, hashed short-lived challenges, ±1 time-step drift, and replay rejection via `last_used_step`. Failed password, MFA verification, and MFA management attempts share the fixed-window account/IP limiter.
+- **Auth:** passwords are `scrypt` hashes with per-user salts; sessions are random 256-bit tokens stored only as SHA-256 hashes; cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS origins. Optional TOTP MFA uses AES-256-GCM encrypted secrets, SHA-256 hashed single-use recovery codes, hashed short-lived challenges, ±1 time-step drift, and replay rejection via `last_used_step`. Failed password, MFA verification, and MFA management attempts share a fixed-window account/IP limiter persisted in Postgres (`rate_limit_buckets`) so limits apply across web replicas; successful sign-in clears the account bucket.
 - **Storage:** AES-256-GCM with a random 96-bit IV per file and 128-bit auth tag; storage paths are validated to stay inside `STORAGE_DIR`.
 - **Headers:** `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, restrictive `Permissions-Policy`; public handoff responses add `no-store`, `noindex`, `no-referrer`, and a strict CSP. Public handoff HTML escapes all clinician/automated text.
 - **Audit immutability:** PostgreSQL triggers reject updates/deletes on `override_events` and `audit_logs`. The public handoff only ever exposes the link ID and case ID, never the raw token.
@@ -284,7 +284,7 @@ Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation
 
 ### Known MVP limitations
 
-- Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC, facility admin console, or self-service password reset yet — add those before a public deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is an in-process fixed-window limiter (`LOGIN_RATE_LIMIT_*`); multiple replicas need a shared store (Redis/WAF) behind the same interface.
+- Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC, facility admin console, or self-service password reset yet — add those before a public deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
 - The inference worker is a classical signal-processing pipeline tuned for clean synthetic strips; it is decision support, not a validated diagnostic model.
 - Encrypted image storage is a local filesystem volume; swap in object storage with the same interface for multi-instance deployments.
 - The Docker entrypoint schedules retention purge automatically (`PURGE_INTERVAL_SECONDS`, default daily). For non-Docker deployments schedule `npm run db:purge` with cron or your platform's job runner; the script is concurrency-safe and only writes `case_purged` events for rows it actually deletes.

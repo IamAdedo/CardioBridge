@@ -1,10 +1,9 @@
 /**
- * Small in-process fixed-window rate limiter for brute-force protection.
+ * Fixed-window rate-limit primitives shared by brute-force protection.
  *
- * The MVP runs as a single Node host (or Docker container), so process-local
- * counters are sufficient to slow credential stuffing. Deployments with
- * multiple replicas should put a shared limiter (Redis/Upstash, gateway WAF)
- * behind the same interface.
+ * The counters themselves live in Postgres (`rate_limit_buckets`) so every web
+ * replica enforces the same budget. This module holds the pure window math and
+ * request-address helper so it can be unit-tested without a database.
  */
 
 export interface RateLimitPolicy {
@@ -21,36 +20,28 @@ export interface RateLimitStatus {
   resetAt: number;
 }
 
-interface Bucket {
+export interface RateLimitBucket {
   count: number;
   resetAt: number;
 }
 
-declare global {
-  // eslint-disable-next-line no-var
-  var __cardiobridgeRateLimits: Map<string, Bucket> | undefined;
-}
-
-const MAX_TRACKED_KEYS = 5000;
-
-function store(): Map<string, Bucket> {
-  if (!globalThis.__cardiobridgeRateLimits) {
-    globalThis.__cardiobridgeRateLimits = new Map();
-  }
-  return globalThis.__cardiobridgeRateLimits;
-}
-
-function normalizePolicy(policy: RateLimitPolicy): { limit: number; windowMs: number } {
+export function normalizePolicy(policy: RateLimitPolicy): { limit: number; windowMs: number } {
   return {
     limit: Math.max(1, Math.floor(policy.limit)),
     windowMs: Math.max(1000, Math.floor(policy.windowMs)),
   };
 }
 
-/** Inspect a key without consuming an attempt. */
-export function peekRateLimit(key: string, policy: RateLimitPolicy, now = Date.now()): RateLimitStatus {
+/**
+ * Evaluate a stored bucket for the current instant. A missing or expired
+ * bucket is treated as empty with a fresh window starting at `now`.
+ */
+export function computeRateLimitStatus(
+  bucket: RateLimitBucket | null | undefined,
+  policy: RateLimitPolicy,
+  now = Date.now(),
+): RateLimitStatus {
   const { limit, windowMs } = normalizePolicy(policy);
-  const bucket = store().get(key);
   if (!bucket || bucket.resetAt <= now) {
     return { allowed: true, remaining: limit, retryAfterSeconds: 0, resetAt: now + windowMs };
   }
@@ -68,53 +59,6 @@ export function peekRateLimit(key: string, policy: RateLimitPolicy, now = Date.n
     retryAfterSeconds: 0,
     resetAt: bucket.resetAt,
   };
-}
-
-/** Record one failure for a key and return the resulting status. */
-export function recordRateLimitFailure(
-  key: string,
-  policy: RateLimitPolicy,
-  now = Date.now(),
-): RateLimitStatus {
-  const { limit, windowMs } = normalizePolicy(policy);
-  const map = store();
-  let bucket = map.get(key);
-  if (!bucket || bucket.resetAt <= now) {
-    bucket = { count: 0, resetAt: now + windowMs };
-    map.set(key, bucket);
-  }
-  bucket.count += 1;
-
-  if (map.size > MAX_TRACKED_KEYS) {
-    for (const [entryKey, entry] of map) {
-      if (entry.resetAt <= now) map.delete(entryKey);
-    }
-  }
-
-  if (bucket.count >= limit) {
-    return {
-      allowed: false,
-      remaining: 0,
-      retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
-      resetAt: bucket.resetAt,
-    };
-  }
-  return {
-    allowed: true,
-    remaining: limit - bucket.count,
-    retryAfterSeconds: 0,
-    resetAt: bucket.resetAt,
-  };
-}
-
-/** Clear a key, e.g. after a successful sign-in. */
-export function resetRateLimit(key: string): void {
-  store().delete(key);
-}
-
-/** Test helper: drop all buckets. */
-export function clearRateLimits(): void {
-  store().clear();
 }
 
 /**

@@ -27,13 +27,13 @@ export async function POST(request: Request) {
   try {
     const hash = await getUserPasswordHash(user.id);
     if (!hash || !verifyPassword(body.password, hash)) {
-      recordMfaManagementFailure(context);
+      await recordMfaManagementFailure(context);
       await writeAudit(null, user.id, null, "mfa_setup_failed", { reason: "invalid_credentials" });
       return jsonError(401, "invalid_credentials", "Incorrect password.");
     }
 
     const result = await startMfaEnrollment(user.id, user.email);
-    resetMfaManagementLimit(context);
+    await resetMfaManagementLimit(context);
     if (!result.ok) {
       return jsonError(
         409,
