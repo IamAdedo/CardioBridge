@@ -219,9 +219,9 @@ npm run test:browser
 
 Covers **45 checks** through the browser UI: login, capture/redaction/attestation gating, quality-gated upload, review + sign-off lock, PDF download, active/revoked/unknown handoff access (410/404 with zero image bytes), AF override flow (adjust HR, dismiss flag, override tier), quality-failure recapture UI, and the case worklist. Artifacts land in `apps/web/.data/browser/`. Override `BROWSER_TEST_BASE_URL`, `SEED_CLINICIAN_*`, or `PLAYWRIGHT_CHANNEL` via env if needed; set `PLAYWRIGHT_CHANNEL=bundled` to use Playwright's downloaded Chromium instead of system Chrome.
 
-CI (`.github/workflows/ci.yml`) runs three jobs on push/PR: inference pytest, web Vitest + typecheck + production build + Postgres migration/seed, and the real-browser E2E against a live Postgres + inference + web stack (bundled Chromium).
+CI (`.github/workflows/ci.yml`) runs four jobs on push/PR: inference pytest; web Vitest + typecheck + production build + Postgres migration/seed; the real-browser E2E against a bare Postgres + inference + web stack; and the Docker Compose stack built from the production images, asserting entrypoint migration/seed/purge output before the same 45-check browser smoke runs against port 3000 (all with bundled Chromium).
 
-Verified against Neon managed Postgres (PG 17, eu-central-1): migrations + seed via direct URL, runtime via pooled URL with TLS, all unit suites and the browser smoke flow green.
+Verified against Neon managed Postgres (PG 17, eu-central-1): migrations + seed via direct URL, runtime via pooled URL with TLS, all unit suites and the browser smoke flow green. Docker Compose (Postgres 16 + inference + standalone web image, entrypoint migrations/seed/retention purge) also builds and passes the full 45-check browser smoke locally and in CI.
 
 Type-check and production build:
 
