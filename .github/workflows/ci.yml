@@ -194,7 +194,7 @@ jobs:
           printf '%s\n' "$logs" | grep -q "Purged "
       - name: Run browser smoke against Compose
         env:
-          BROWSER_TEST_BASE_URL: http://127.0.0.1:3000
+          BROWSER_TEST_BASE_URL: http://localhost:3000
           PLAYWRIGHT_CHANNEL: bundled
         run: npm --prefix apps/web run test:browser
       - name: Container logs on failure
