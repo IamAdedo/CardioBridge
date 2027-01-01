@@ -71,6 +71,7 @@ services/inference/       FastAPI inference worker + pytest suite
 db/migrations/            SQL migrations (0001_init.sql, 0002_mfa.sql, 0003_rate_limits.sql, 0004_case_images.sql)
 fixtures/                 Synthetic ECG fixtures (normal, AF, STEMI, quality failures, EXIF examples)
 docs/prd.md               Product requirements
+docs/operations.md        Operations runbook: retention purge + Vercel Cron setup/verification
 docker-compose.yml        Postgres + inference + web stack
 .env.example              Configuration template (copy to .env)
 ```
@@ -233,6 +234,8 @@ If you change `STORAGE_ENCRYPTION_KEY` without step 2's previous key or step 3's
 
 ## Retention purge scheduling
 
+> **Full runbook:** [`docs/operations.md`](docs/operations.md) documents exactly what the purge deletes and preserves, every trigger mode, Vercel Cron activation/verification/logs, plan limits, secret rotation, and external cron/systemd/Task Scheduler examples.
+
 Retention removes cases past `expires_at` or older than `RETENTION_DAYS` (default 30) plus their encrypted payloads, logs `case_purged` to the immutable audit trail, and deletes expired sessions, MFA challenges, and rate-limit buckets. `audit_logs` and `override_events` are never deleted.
 
 | Deployment | How purging runs | Configuration |
@@ -262,6 +265,22 @@ Example external crontab for a bare-metal/LAN server (with `PURGE_SCHEDULER=off`
 ```
 
 On a LAN-hosted server without Docker, set `NEXT_PUBLIC_APP_URL=http://<lan-ip>:3000` (and `COOKIE_SECURE=false` if served over plain HTTP) so generated handoff links resolve for other devices on the network, and restart the app after changes.
+
+### Vercel Cron quick reference
+
+For this deployment (`cardiobridge`, root directory `apps/web`, schedule `0 3 * * *` UTC):
+
+```bash
+# Confirm the cron is registered on the deployed production project
+vercel crons list --project cardiobridge --scope iamadedo
+
+# Trigger the purge immediately (Windows Git Bash needs MSYS_NO_PATHCONV=1)
+MSYS_NO_PATHCONV=1 vercel crons run /api/internal/purge --project cardiobridge --scope iamadedo
+```
+
+- Dashboard: project **cardiobridge** → **Observability** → **Schedules** → **Cron Jobs** tab → **View Logs**.
+- Requires `CRON_SECRET` in the Production environment and a production deployment created **after** setting it (Vercel sends `Authorization: Bearer <CRON_SECRET>` automatically).
+- Hobby plan allows once-per-day schedules and may invoke any time within the scheduled hour; Vercel does not retry failed runs, and the purge is idempotent. See [`docs/operations.md`](docs/operations.md) for changing the schedule, disabling it, rotating the secret, and the legacy Cron Jobs → Schedules note.
 
 ---
 
