@@ -69,8 +69,14 @@ try {
   }
 
   const sessions = await client.query("delete from sessions where expires_at <= now()");
+  const challenges = await client.query(
+    `delete from mfa_challenges
+      where expires_at <= now()
+         or (consumed_at is not null and consumed_at <= now() - interval '1 day')`,
+  );
   console.log(
-    `Purged ${purged} expired case(s) (retention ${retentionDays} days) and ${sessions.rowCount ?? 0} expired session(s).`,
+    `Purged ${purged} expired case(s) (retention ${retentionDays} days), ` +
+      `${sessions.rowCount ?? 0} expired session(s) and ${challenges.rowCount ?? 0} expired MFA challenge(s).`,
   );
 } finally {
   await client.end();

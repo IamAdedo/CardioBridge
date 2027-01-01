@@ -2,6 +2,12 @@ import { createSession, setSessionCookie, verifyPassword } from "@/lib/auth";
 import { query } from "@/lib/db";
 import { readJsonBody, jsonError, jsonOk } from "@/lib/http";
 import { writeAudit } from "@/lib/cases";
+import {
+  AUTH_ACCOUNT_POLICY as LOGIN_ACCOUNT_POLICY,
+  AUTH_IP_POLICY as LOGIN_IP_POLICY,
+  positiveInt,
+} from "@/lib/mfa-config";
+import { createMfaChallenge, getMfaStatus } from "@/lib/mfa-server";
 import { sha256Hex } from "@/lib/privacy-server";
 import {
   clientIpFromRequest,
@@ -15,21 +21,6 @@ interface LoginBody {
   email?: unknown;
   password?: unknown;
 }
-
-function positiveInt(value: string | undefined, fallback: number): number {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
-}
-
-const LOGIN_WINDOW_MS = positiveInt(process.env.LOGIN_RATE_LIMIT_WINDOW_SECONDS, 300) * 1000;
-const LOGIN_IP_POLICY = {
-  limit: positiveInt(process.env.LOGIN_RATE_LIMIT_IP_MAX, 20),
-  windowMs: LOGIN_WINDOW_MS,
-};
-const LOGIN_ACCOUNT_POLICY = {
-  limit: positiveInt(process.env.LOGIN_RATE_LIMIT_ACCOUNT_MAX, 8),
-  windowMs: LOGIN_WINDOW_MS,
-};
 
 export async function POST(request: Request) {
   const body = await readJsonBody<LoginBody>(request);
@@ -84,6 +75,23 @@ export async function POST(request: Request) {
     }
 
     resetRateLimit(accountKey);
+
+    const mfaStatus = await getMfaStatus(row.id);
+    if (mfaStatus.enabled) {
+      const ttlSeconds = positiveInt(process.env.MFA_CHALLENGE_TTL_SECONDS, 300);
+      const challenge = await createMfaChallenge(row.id, ttlSeconds);
+      await writeAudit(null, row.id, null, "mfa_challenge_issued", {
+        role: row.role,
+        facility_code: row.facility_code,
+        expires_in_seconds: challenge.ttlSeconds,
+      });
+      return jsonOk({
+        mfa_required: true,
+        challenge_token: challenge.token,
+        expires_in: challenge.ttlSeconds,
+      });
+    }
+
     const session = await createSession(row.id);
     await setSessionCookie(session.token, session.expiresAt);
     await writeAudit(null, row.id, null, "clinician_login", { role: row.role, facility_code: row.facility_code });

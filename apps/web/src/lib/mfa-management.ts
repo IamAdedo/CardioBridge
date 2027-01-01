@@ -1,0 +1,50 @@
+import type { NextResponse } from "next/server";
+import { writeAudit } from "./cases";
+import { jsonError } from "./http";
+import { AUTH_ACCOUNT_POLICY, AUTH_IP_POLICY } from "./mfa-config";
+import { clientIpFromRequest, peekRateLimit, recordRateLimitFailure, resetRateLimit } from "./rate-limit";
+
+export interface MfaRateLimitContext {
+  ipKey: string;
+  accountKey: string;
+}
+
+export async function beginMfaManagement(
+  stage: string,
+  userId: string,
+  request: Request,
+): Promise<{ blocked: NextResponse | null; context: MfaRateLimitContext }> {
+  const ipKey = `${stage}:ip:${clientIpFromRequest(request)}`;
+  const accountKey = `${stage}:account:${userId}`;
+  const context = { ipKey, accountKey };
+  const ipStatus = peekRateLimit(ipKey, AUTH_IP_POLICY);
+  const accountStatus = peekRateLimit(accountKey, AUTH_ACCOUNT_POLICY);
+  if (ipStatus.allowed && accountStatus.allowed) return { blocked: null, context };
+
+  const retryAfter = Math.max(ipStatus.retryAfterSeconds, accountStatus.retryAfterSeconds, 1);
+  await writeAudit(null, userId, null, "mfa_rate_limited", {
+    stage,
+    scope: !accountStatus.allowed ? "account" : "ip",
+    retry_after_seconds: retryAfter,
+  }).catch(() => undefined);
+  return {
+    blocked: jsonError(
+      429,
+      "rate_limited",
+      `Too many failed verification attempts. Try again in ${retryAfter} seconds.`,
+      undefined,
+      { "Retry-After": String(retryAfter) },
+    ),
+    context,
+  };
+}
+
+export function recordMfaManagementFailure(context: MfaRateLimitContext): void {
+  recordRateLimitFailure(context.ipKey, AUTH_IP_POLICY);
+  recordRateLimitFailure(context.accountKey, AUTH_ACCOUNT_POLICY);
+}
+
+export function resetMfaManagementLimit(context: MfaRateLimitContext): void {
+  resetRateLimit(context.ipKey);
+  resetRateLimit(context.accountKey);
+}
