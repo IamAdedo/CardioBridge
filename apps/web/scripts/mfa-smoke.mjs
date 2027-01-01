@@ -34,7 +34,8 @@ if (!dbUrl) throw new Error("DATABASE_URL must be configured (env or root .env).
 const BASE = process.env.BROWSER_TEST_BASE_URL || "http://localhost:3000";
 const browserChannel = process.env.PLAYWRIGHT_CHANNEL || "chrome";
 const email = `mfa-e2e-${Date.now()}@cardiobridge.local`;
-const password = "mfa-live-pass-123";
+let password = "mfa-live-pass-123";
+const newPassword = "mfa-live-pass-456";
 const salt = randomBytes(16).toString("hex");
 const passwordHash = `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
 
@@ -87,6 +88,14 @@ async function waitForStableStep() {
     if (msIntoStep > 1000 && msIntoStep < 4000) return stepNow();
     await sleep(300);
   }
+}
+
+function cookieFrom(response) {
+  const values =
+    typeof response.headers.getSetCookie === "function"
+      ? response.headers.getSetCookie()
+      : [response.headers.get("set-cookie")].filter(Boolean);
+  return values.map((value) => value.split(";")[0]).join("; ");
 }
 
 let passed = 0;
@@ -235,6 +244,64 @@ try {
   const mfaHeadingVisible = await page.getByRole("heading", { name: "Confirm it's you" }).isVisible().catch(() => false);
   check("password-only login works after disabling MFA", !mfaHeadingVisible);
 
+  console.log("\n[4] Self-service password change");
+  const otherLogin = await fetch(`${BASE}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const otherCookie = cookieFrom(otherLogin);
+  check(
+    "second session signs in before password change",
+    otherLogin.status === 200 && otherCookie.includes("cb_session="),
+    `status=${otherLogin.status}`,
+  );
+
+  await page.goto(`${BASE}/security`, { waitUntil: "networkidle" });
+  await page.getByRole("heading", { name: "Password", exact: true }).waitFor();
+  await page.locator("#password-current").fill(password);
+  await page.locator("#password-new").fill(newPassword);
+  await page.locator("#password-confirm").fill("mismatch-password-123");
+  await page.getByRole("button", { name: "Update password", exact: true }).click();
+  await page.getByText("New password and confirmation do not match.").waitFor();
+  check("password form rejects mismatched confirmation", true);
+
+  await page.locator("#password-confirm").fill(newPassword);
+  await page.locator("#password-current").fill("wrong-current-123");
+  await page.getByRole("button", { name: "Update password", exact: true }).click();
+  await page.getByText("Current password is incorrect.").waitFor();
+  check("wrong current password is rejected", true);
+
+  await page.locator("#password-current").fill(password);
+  await page.getByRole("button", { name: "Update password", exact: true }).click();
+  await page.getByText(/Password updated\. 1 other session signed out\./).waitFor();
+  check("password can be changed from Security", true);
+  password = newPassword;
+
+  const otherMe = await fetch(`${BASE}/api/me`, { headers: { cookie: otherCookie } });
+  check("other sessions are revoked after password change", otherMe.status === 401, `status=${otherMe.status}`);
+  const sessionCount = await client.query(
+    "select count(*)::int as count from sessions where user_id = $1",
+    [userId],
+  );
+  check(
+    "current session stays signed in after password change",
+    Number(sessionCount.rows[0]?.count) === 1,
+    JSON.stringify(sessionCount.rows[0]),
+  );
+
+  const oldPasswordLogin = await fetch(`${BASE}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password: "mfa-live-pass-123" }),
+  });
+  check("old password no longer signs in", oldPasswordLogin.status === 401, `status=${oldPasswordLogin.status}`);
+
+  await logout();
+  await loginCredentials();
+  await page.waitForURL(`${BASE}/`, { timeout: 15_000 });
+  check("new password signs in through the UI", true);
+
   const audit = await client.query(
     "select distinct event_type from audit_logs where actor_id = $1 order by event_type",
     [userId],
@@ -249,6 +316,8 @@ try {
     "clinician_login",
     "mfa_backup_codes_regenerated",
     "mfa_disabled",
+    "password_change_failed",
+    "password_changed",
   ]) {
     check(`audit event recorded: ${expected}`, events.has(expected));
   }
@@ -266,7 +335,7 @@ try {
   );
   check("no unexpected browser errors", diagnostics.length === 0, diagnostics.join(" | "));
 
-  console.log("\n[4] Shared Postgres rate-limit buckets");
+  console.log("\n[5] Shared Postgres rate-limit buckets");
   const suffix = `${Date.now()}-${randomBytes(3).toString("hex")}`;
   const rlEmail = `ratelimit-${suffix}@cardiobridge.local`;
   const rlIp = `203.0.113.${randomBytes(1)[0] || 1}`;

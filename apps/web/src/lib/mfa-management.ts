@@ -18,6 +18,7 @@ export async function beginMfaManagement(
   stage: string,
   userId: string,
   request: Request,
+  rateLimitEvent: string = "mfa_rate_limited",
 ): Promise<{ blocked: NextResponse | null; context: MfaRateLimitContext }> {
   const ipKey = `${stage}:ip:${clientIpFromRequest(request)}`;
   const accountKey = `${stage}:account:${userId}`;
@@ -29,7 +30,7 @@ export async function beginMfaManagement(
   if (ipStatus.allowed && accountStatus.allowed) return { blocked: null, context };
 
   const retryAfter = Math.max(ipStatus.retryAfterSeconds, accountStatus.retryAfterSeconds, 1);
-  await writeAudit(null, userId, null, "mfa_rate_limited", {
+  await writeAudit(null, userId, null, rateLimitEvent, {
     stage,
     scope: !accountStatus.allowed ? "account" : "ip",
     retry_after_seconds: retryAfter,

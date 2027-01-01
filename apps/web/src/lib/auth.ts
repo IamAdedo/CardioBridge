@@ -90,6 +90,16 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   }
 }
 
+export async function getCurrentSessionTokenHash(): Promise<string | null> {
+  try {
+    const store = await cookies();
+    const token = store.get(SESSION_COOKIE)?.value;
+    return token ? hashToken(token) : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function revokeCurrentSession(): Promise<void> {
   try {
     const store = await cookies();

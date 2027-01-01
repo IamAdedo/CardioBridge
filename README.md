@@ -23,7 +23,7 @@ Additional guarantees:
 - **Immutable, de-identified audit trail** — sign-off writes per-field `override_events` (Confirm / Adjust / Reject with AI value, clinician value, and reason) plus an append-only `audit_logs` table. SQL triggers reject any `UPDATE`/`DELETE`. Audit history survives retention purges because `case_id` is intentionally not a foreign key.
 - **Expiring links** — tokens are 256-bit random, returned once, and only their SHA-256 hash is stored. Default TTL **24 h**, configurable 1–168 h, revocable immediately.
 - **Retention purge** — expired cases (and their encrypted image payloads, whether filesystem or Postgres-backed) are deleted while logging `case_purged` in the audit trail (default 30 days), along with expired sessions, MFA challenges, and rate-limit buckets. Scheduled automatically via Vercel Cron on Vercel, the Docker entrypoint loop in Compose, or the in-process scheduler on self-hosted Node servers; can also be run manually with `db:purge` or the protected `/api/internal/purge` endpoint.
-- **Two-factor authentication** — optional TOTP for every clinician account (enroll from **Security**). TOTP secrets are encrypted at rest with `STORAGE_ENCRYPTION_KEY`, recovery codes are stored as SHA-256 hashes and single-use, sign-in challenges are short-lived hashed tokens, and accepted time-steps are tracked to block code replay. Enrollment, challenge, failure, verification, recovery-code regeneration, and disable events are audited.
+- **Account security** — signed-in clinicians can change their own password from **Security** (requires the current password, enforces the 12-character minimum, keeps the current session signed in, and revokes all other sessions and pending MFA challenges). Optional TOTP two-factor authentication is available per account (enroll from **Security**): TOTP secrets are encrypted at rest with `STORAGE_ENCRYPTION_KEY`, recovery codes are stored as SHA-256 hashes and single-use, sign-in challenges are short-lived hashed tokens, and accepted time-steps are tracked to block code replay. Password changes and MFA enrollment, challenge, failure, verification, recovery-code regeneration, and disable events are audited without ever logging passwords or secrets.
 
 ---
 
@@ -245,7 +245,7 @@ There are two ways to manage accounts: an **in-app facility admin console** for 
    - set a temporary password (revokes that clinician's sessions and pending MFA challenges; also re-enables a disabled account),
    - reset a lost authenticator (removes TOTP enrollment, recovery codes, challenges, and sessions),
    - disable an account (replaces the password with a non-matching marker and revokes sessions/challenges).
-4. Admins cannot change their own account from this page — use **Security** for own MFA/password or the CLI. Every admin action is recorded in `audit_logs` (`clinician_created`, `clinician_password_reset`, `clinician_mfa_reset`, `clinician_disabled`). Non-admin users do not see **Clinicians** and receive `403` from the admin API.
+4. Admins cannot change their own account from this page — use **Security** (`/security`) to change your own password or manage MFA, or use the CLI. Every admin action is recorded in `audit_logs` (`clinician_created`, `clinician_password_reset`, `clinician_mfa_reset`, `clinician_disabled`). Non-admin users do not see **Clinicians** and receive `403` from the admin API.
 
 ### CLI (bootstrap / break-glass)
 
@@ -342,7 +342,7 @@ MSYS_NO_PATHCONV=1 vercel crons run /api/internal/purge --project cardiobridge -
 
 ## Using the app
 
-1. **Sign in** at `/login` (demo credentials above). After signing in, open **Security** to enroll TOTP two-factor authentication with an authenticator app; subsequent sign-ins require the 6-digit code or a recovery code.
+1. **Sign in** at `/login` (demo credentials above). After signing in, open **Security** to change your own password and optionally enroll TOTP two-factor authentication with an authenticator app; subsequent sign-ins require the 6-digit code or a recovery code.
 2. **Capture & redact** at `/capture`:
    - Take a photo, upload JPEG/PNG/WebP/PDF, or load one of the synthetic sample strips (`Normal sinus`, `AF irregular`, `ST elevation`, `Clipped artifact`).
    - Optionally open **Deskew, rotate & crop** to drag the four page-corner handles and/or rotate ±12°; apply framing.
@@ -375,7 +375,7 @@ npm run test:web
 npm run test:inference
 ```
 
-- Web: **101 tests** across 13 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage + key-rotation tests (`storage.test.ts`), retention purge/auth tests (`retention.test.ts`), health-check tests (`health.test.ts`), clinician admin validation/service tests (`clinician-admin.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
+- Web: **108 tests** across 14 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage + key-rotation tests (`storage.test.ts`), retention purge/auth tests (`retention.test.ts`), health-check tests (`health.test.ts`), clinician admin validation/service tests (`clinician-admin.test.ts`), self-service password-change validation/revocation/audit tests (`account.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
 - Inference: **66 tests** (`services/inference/tests/`).
 
 Redaction-aware inference: the client burns black redaction bars into the image before upload. The quality gate and ECG trace extractor explicitly mask those thick solid-black blocks, so headers/footers do not trigger a false border-clipping failure, skew the blur/glare metrics, or get mistaken for the rhythm strip. Thin waveform lines touching the edge still fail clipping (`test_client_redaction_boxes_do_not_trigger_false_border_clipping`, `test_redaction_boxes_do_not_mask_real_border_clipping`, `test_thin_black_border_line_still_counts_as_clipping`).
@@ -389,15 +389,15 @@ npm run test:browser
 
 Covers **45 checks** through the browser UI: login, capture/redaction/attestation gating, quality-gated upload, review + sign-off lock, PDF download, active/revoked/unknown handoff access (410/404 with zero image bytes), AF override flow (adjust HR, dismiss flag, override tier), quality-failure recapture UI, and the case worklist. Artifacts land in `apps/web/.data/browser/`. Override `BROWSER_TEST_BASE_URL`, `SEED_CLINICIAN_*`, or `PLAYWRIGHT_CHANNEL` via env if needed; set `PLAYWRIGHT_CHANNEL=bundled` to use Playwright's downloaded Chromium instead of system Chrome.
 
-MFA browser smoke (creates a temporary clinician in the configured database, drives the Security page and login challenge, then removes the user):
+MFA & account-security browser smoke (creates a temporary clinician in the configured database, drives the Security page and login challenge, then removes the user):
 
 ```bash
 npm run test:mfa
 ```
 
-Covers **31 checks**: TOTP enrollment, recovery-code issuance, password step pausing for MFA, bad-code rejection, TOTP login, replay rejection, recovery-code login, code-count decrement, recovery-code regeneration, disable with password + code, password-only login after disable, audits, row cleanup, and shared Postgres rate-limit buckets (8 failures -> `429` + `Retry-After`, persisted counters, concurrent atomic increments). Override `BROWSER_TEST_BASE_URL`, `DATABASE_URL`, or `PLAYWRIGHT_CHANNEL` via env.
+Covers **41 checks**: TOTP enrollment, recovery-code issuance, password step pausing for MFA, bad-code rejection, TOTP login, replay rejection, recovery-code login, code-count decrement, recovery-code regeneration, disable with password + code, password-only login after disable, self-service password change (mismatch and wrong-current validation, other-session revocation, current session retained, old password rejected, new password login), audits, row cleanup, and shared Postgres rate-limit buckets (8 failures -> `429` + `Retry-After`, persisted counters, concurrent atomic increments). Override `BROWSER_TEST_BASE_URL`, `DATABASE_URL`, or `PLAYWRIGHT_CHANNEL` via env.
 
-CI (`.github/workflows/ci.yml`) runs four jobs on push/PR: inference pytest; web Vitest + typecheck + production build + Postgres migration/seed; the real-browser E2E against a bare Postgres + inference + web stack; and the Docker Compose stack built from the production images, asserting entrypoint migrations (`0001`–`0004`)/seed/purge output before the same 45-check browser smoke and 31-check MFA smoke run against port 3000 (all with bundled Chromium).
+CI (`.github/workflows/ci.yml`) runs four jobs on push/PR: inference pytest; web Vitest + typecheck + production build + Postgres migration/seed; the real-browser E2E against a bare Postgres + inference + web stack; and the Docker Compose stack built from the production images, asserting entrypoint migrations (`0001`–`0004`)/seed/purge output before the same 45-check browser smoke and 41-check account-security smoke run against port 3000 (all with bundled Chromium).
 
 Verified against Neon managed Postgres (PG 17, eu-central-1): migrations + seed via direct URL, runtime via pooled URL with TLS, all unit suites and the browser smoke flow green. Docker Compose (Postgres 16 + inference + standalone web image, entrypoint migrations/seed/retention purge) also builds and passes the full 45-check browser smoke locally and in CI.
 
@@ -415,6 +415,7 @@ npm run build
 | Method & path | Auth | Purpose |
 |---------------|------|---------|
 | `POST /api/auth/login` | public | Credential login (scrypt verify). Without MFA enabled, sets `HttpOnly`, `SameSite=Lax` `cb_session` cookie (SHA-256 hash stored in `sessions`). With MFA enabled, returns `{ mfa_required: true, challenge_token, expires_in }` and no session cookie. Failed attempts are rate-limited per account and IP; over-limit returns `429` with `Retry-After` and an immutable `login_rate_limited` audit event |
+| `POST /api/auth/password` | session | Self-service password change: verifies the current password, enforces the 12–256 char policy, updates the scrypt hash, revokes all other sessions and pending MFA challenges while keeping the current session, rate-limits failures, and audits `password_changed`/`password_change_failed` without logging passwords |
 | `POST /api/auth/mfa/verify` | challenge token | Verifies a TOTP or recovery code for a pending challenge, consumes it once, and creates the session. Rejects replayed TOTP steps (`code_replayed`), caps attempts per challenge, and rate-limits failures |
 | `GET /api/auth/mfa` | session | MFA status (`enabled`, `pending`, `backupCodesRemaining`, `confirmedAt`) |
 | `POST /api/auth/mfa/setup` | session | Re-authenticates with password and returns a fresh TOTP secret + `otpauth://` URI for enrollment |
@@ -456,7 +457,7 @@ Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation
 
 ### Known MVP limitations
 
-- Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC or email-based self-service password reset yet. Facility administrators (`admin` role) can manage accounts in-app at `/admin/clinicians`; use `npm run db:clinician` for bootstrapping the first admin or break-glass recovery (see **Clinician account management**). Add SSO and email reset before a large public clinical deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
+- Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC or email-based password recovery yet (signed-in clinicians can change their own password from **Security**). Facility administrators (`admin` role) can manage accounts in-app at `/admin/clinicians`; use `npm run db:clinician` for bootstrapping the first admin or break-glass recovery (see **Clinician account management**). Add SSO and email reset before a large public clinical deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, MFA management, and password change) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
 - The inference worker is a classical signal-processing pipeline tuned for clean synthetic strips; it is decision support, not a validated diagnostic model.
 - Encrypted image storage defaults to a local filesystem volume; set `STORAGE_BACKEND=postgres` (migration `0004_case_images.sql`) to keep AES-256-GCM ciphertext in the database across serverless/multi-instance deployments, or swap in object storage behind the same `storage.ts` interface.
 - Retention purge runs automatically via Vercel Cron (`apps/web/vercel.json` → `/api/internal/purge` with `CRON_SECRET`), the Docker entrypoint loop (`PURGE_INTERVAL_SECONDS`, default daily), or the self-hosted Node in-process scheduler; set `PURGE_SCHEDULER=off` and schedule `npm run db:purge` / the HTTP endpoint if you prefer external cron. The purge is concurrency-safe and only writes `case_purged` events for rows it actually deletes.

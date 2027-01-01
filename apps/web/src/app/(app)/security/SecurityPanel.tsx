@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   ShieldOff,
 } from "lucide-react";
+import { MIN_PASSWORD_LENGTH } from "@/lib/clinician-rules";
 
 interface MfaStatus {
   enabled: boolean;
@@ -74,6 +75,12 @@ export function SecurityPanel() {
   const [codesOrigin, setCodesOrigin] = useState<"enabled" | "regenerated" | null>(null);
   const [enabledAction, setEnabledAction] = useState<"none" | "regenerate" | "disable">("none");
   const [copied, setCopied] = useState<string | null>(null);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -112,6 +119,47 @@ export function SecurityPanel() {
   function resetMessages() {
     setError(null);
     setNotice(null);
+  }
+
+  async function changePassword(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (passwordBusy) return;
+    setPasswordError(null);
+    setPasswordNotice(null);
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      setPasswordError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError("New password and confirmation do not match.");
+      return;
+    }
+    setPasswordBusy(true);
+    try {
+      const { ok, payload } = await postJson<
+        { changed: boolean; sessions_revoked: number } & ApiErrorShape
+      >("/api/auth/password", {
+        current_password: currentPassword,
+        new_password: newPassword,
+      });
+      if (!ok || !payload?.changed) {
+        setPasswordError(errorMessage(payload, "Unable to update your password."));
+        return;
+      }
+      const revoked = Number(payload.sessions_revoked ?? 0);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordNotice(
+        revoked > 0
+          ? `Password updated. ${revoked} other session${revoked === 1 ? "" : "s"} signed out.`
+          : "Password updated.",
+      );
+    } catch {
+      setPasswordError("Network error. Please try again.");
+    } finally {
+      setPasswordBusy(false);
+    }
   }
 
   async function startSetup(event: React.FormEvent<HTMLFormElement>) {
@@ -232,10 +280,10 @@ export function SecurityPanel() {
     <div className="mx-auto max-w-3xl space-y-6">
       <header className="space-y-2">
         <div className="text-[11px] font-bold uppercase tracking-[0.09em] text-teal-700">Account security</div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">Two-factor authentication</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900">Security</h1>
         <p className="max-w-2xl text-sm leading-relaxed text-slate-600">
-          Add a time-based one-time code from an authenticator app on top of your password. Recovery codes let you
-          sign in if you lose access to the app. Every verification attempt is recorded in the immutable audit trail.
+          Manage your password and add a time-based one-time code from an authenticator app on top of it. Recovery codes
+          let you sign in if you lose access to the app. Security changes are recorded in the immutable audit trail.
         </p>
       </header>
 
@@ -303,6 +351,109 @@ export function SecurityPanel() {
           </div>
         </section>
       ) : null}
+
+      <section className="cb-card p-5 sm:p-6" aria-labelledby="password-heading">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-slate-500">
+            <LockKeyhole className="h-[18px] w-[18px]" aria-hidden="true" />
+          </div>
+          <div>
+            <h2 id="password-heading" className="text-base font-bold text-slate-900">
+              Password
+            </h2>
+            <p className="text-[12.5px] text-slate-500">Change the password you use to sign in.</p>
+          </div>
+        </div>
+
+        {passwordNotice ? (
+          <div
+            role="status"
+            className="mt-4 rounded-xl border border-teal-200 bg-teal-50 px-4 py-3 text-[13px] font-medium text-teal-900"
+          >
+            {passwordNotice}
+          </div>
+        ) : null}
+
+        {passwordError ? (
+          <div
+            role="alert"
+            className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-[13px] font-medium text-red-800"
+          >
+            {passwordError}
+          </div>
+        ) : null}
+
+        <form onSubmit={changePassword} className="mt-5 space-y-4">
+          <div>
+            <label htmlFor="password-current" className="mb-1.5 block text-[13px] font-semibold text-slate-700">
+              Current password
+            </label>
+            <input
+              id="password-current"
+              name="current_password"
+              type="password"
+              autoComplete="current-password"
+              required
+              value={currentPassword}
+              onChange={(event) => setCurrentPassword(event.target.value)}
+              className="cb-focus w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600"
+            />
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="password-new" className="mb-1.5 block text-[13px] font-semibold text-slate-700">
+                New password
+              </label>
+              <input
+                id="password-new"
+                name="new_password"
+                type="password"
+                autoComplete="new-password"
+                required
+                minLength={MIN_PASSWORD_LENGTH}
+                maxLength={256}
+                value={newPassword}
+                onChange={(event) => setNewPassword(event.target.value)}
+                className="cb-focus w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label htmlFor="password-confirm" className="mb-1.5 block text-[13px] font-semibold text-slate-700">
+                Confirm new password
+              </label>
+              <input
+                id="password-confirm"
+                name="confirm_password"
+                type="password"
+                autoComplete="new-password"
+                required
+                minLength={MIN_PASSWORD_LENGTH}
+                maxLength={256}
+                value={confirmPassword}
+                onChange={(event) => setConfirmPassword(event.target.value)}
+                className="cb-focus w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600"
+              />
+            </div>
+          </div>
+          <p className="text-[12px] leading-relaxed text-slate-500">
+            Use at least {MIN_PASSWORD_LENGTH} characters. Changing your password signs out all other active sessions;
+            this session stays signed in.
+          </p>
+          <button
+            type="submit"
+            disabled={
+              passwordBusy ||
+              currentPassword.length === 0 ||
+              newPassword.length === 0 ||
+              confirmPassword.length === 0
+            }
+            className="cb-focus inline-flex items-center gap-2 rounded-xl bg-teal-900 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-teal-950 disabled:opacity-50"
+          >
+            {passwordBusy ? "Updating…" : "Update password"}
+            <KeyRound className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </form>
+      </section>
 
       {!status && !loadError ? (
         <section className="cb-card p-6 text-sm text-slate-500">Loading security settings…</section>
