@@ -1,30 +1,13 @@
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { cookies } from "next/headers";
 import { query } from "./db";
 import { hashToken } from "./privacy-server";
+import { hashPassword, verifyPassword } from "./password";
 import type { SessionUser } from "./types";
 
 export const SESSION_COOKIE = "cb_session";
 
-const SCRYPT_KEYLEN = 64;
-
-export function hashPassword(password: string, salt?: string): string {
-  const usedSalt = salt ?? randomBytes(16).toString("hex");
-  const derived = scryptSync(password, usedSalt, SCRYPT_KEYLEN).toString("hex");
-  return `scrypt$${usedSalt}$${derived}`;
-}
-
-export function verifyPassword(password: string, stored: string): boolean {
-  try {
-    const [scheme, salt, expectedHex] = stored.split("$");
-    if (scheme !== "scrypt" || !salt || !expectedHex) return false;
-    const expected = Buffer.from(expectedHex, "hex");
-    const actual = scryptSync(password, salt, expected.length);
-    return expected.length === actual.length && timingSafeEqual(expected, actual);
-  } catch {
-    return false;
-  }
-}
+export { hashPassword, verifyPassword };
 
 function shouldUseSecureCookie(): boolean {
   if (process.env.COOKIE_SECURE === "true") return true;

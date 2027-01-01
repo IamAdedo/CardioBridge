@@ -234,6 +234,21 @@ If you change `STORAGE_ENCRYPTION_KEY` without step 2's previous key or step 3's
 
 ## Clinician account management
 
+There are two ways to manage accounts: an **in-app facility admin console** for day-to-day account management, and the **CLI** for bootstrapping the first administrator and break-glass recovery.
+
+### In-app facility admin console
+
+1. Bootstrap an administrator once with the CLI (see below), e.g. `create --role admin`.
+2. Sign in as that administrator and open **Clinicians** in the sidebar (`/admin/clinicians`).
+3. From there an administrator can, scoped to their own facility:
+   - create a clinician account with a temporary password (generate/copy in the form; the password is submitted over HTTPS, stored only as a scrypt hash, and never returned by the API),
+   - set a temporary password (revokes that clinician's sessions and pending MFA challenges; also re-enables a disabled account),
+   - reset a lost authenticator (removes TOTP enrollment, recovery codes, challenges, and sessions),
+   - disable an account (replaces the password with a non-matching marker and revokes sessions/challenges).
+4. Admins cannot change their own account from this page — use **Security** for own MFA/password or the CLI. Every admin action is recorded in `audit_logs` (`clinician_created`, `clinician_password_reset`, `clinician_mfa_reset`, `clinician_disabled`). Non-admin users do not see **Clinicians** and receive `403` from the admin API.
+
+### CLI (bootstrap / break-glass)
+
 Use the CLI to create real clinician accounts, change passwords, disable accounts (the seeded demo account, a departed clinician, or a compromised account), or reset a lost authenticator. It connects using `DATABASE_URL_DIRECT` (falls back to `DATABASE_URL`) and never accepts passwords as command-line arguments — pass them via the `CLINICIAN_PASSWORD` environment variable or piped stdin, and never echo the value.
 
 ```bash
@@ -269,7 +284,7 @@ Valid roles: `junior_doctor`, `ecg_technologist`, `nurse`, `consultant_cardiolog
     npm --prefix apps/web run db:clinician -- list
   ```
   To provision the first production clinician and close the public demo login, run `create` for the real account (saving its password in your password manager), verify sign-in, then run `disable --email doctor@cardiobridge.local`. `SEED_DEMO_CLINICIAN=false` (Compose defaults to `true`) prevents the container entrypoint from re-seeding the demo account on restart.
-- Account changes are not yet written to `audit_logs` by the CLI; use `list` and your password manager/secret store as the source of truth until an admin console exists.
+- CLI account changes are not written to `audit_logs` (the in-app admin console does write audit events); use `list` and your password manager/secret store as the source of truth for break-glass operations.
 
 ---
 
@@ -360,7 +375,7 @@ npm run test:web
 npm run test:inference
 ```
 
-- Web: **88 tests** across 12 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage + key-rotation tests (`storage.test.ts`), retention purge/auth tests (`retention.test.ts`), health-check tests (`health.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
+- Web: **101 tests** across 13 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage + key-rotation tests (`storage.test.ts`), retention purge/auth tests (`retention.test.ts`), health-check tests (`health.test.ts`), clinician admin validation/service tests (`clinician-admin.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
 - Inference: **66 tests** (`services/inference/tests/`).
 
 Redaction-aware inference: the client burns black redaction bars into the image before upload. The quality gate and ECG trace extractor explicitly mask those thick solid-black blocks, so headers/footers do not trigger a false border-clipping failure, skew the blur/glare metrics, or get mistaken for the rhythm strip. Thin waveform lines touching the edge still fail clipping (`test_client_redaction_boxes_do_not_trigger_false_border_clipping`, `test_redaction_boxes_do_not_mask_real_border_clipping`, `test_thin_black_border_line_still_counts_as_clipping`).
@@ -420,6 +435,8 @@ npm run build
 | `GET /handoff/[token]/image` | public token | Redacted ECG bytes; `404`/`410` plain-text denial before any storage read |
 | `GET/POST /api/internal/purge` | `Authorization: Bearer <CRON_SECRET>` | Runs the retention purge (used by Vercel Cron; returns counts as JSON, `503` if unconfigured, `401` on bad auth) |
 | `GET /api/health` | public (safe metadata only) | Web readiness check: database connectivity, valid storage encryption key, and configured inference secret. Returns `200` when all pass, `503` with `status: "degraded"` otherwise; never exposes values. Used by the Docker `HEALTHCHECK` |
+| `GET/POST /api/admin/clinicians` | admin session | List / create clinician accounts at the admin's facility |
+| `PATCH /api/admin/clinicians/[id]` | admin session | Facility-scoped account action (`disable`, `reset_mfa`, or `set_password`); self-actions rejected; audits every change |
 | `GET /health` (inference) | internal | Worker health |
 
 Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation`, `redaction_confirmed_at`; header `X-Redaction-Proof`).
@@ -434,12 +451,12 @@ Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation
 - **Auth:** passwords are `scrypt` hashes with per-user salts; sessions are random 256-bit tokens stored only as SHA-256 hashes; cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS origins. Optional TOTP MFA uses AES-256-GCM encrypted secrets, SHA-256 hashed single-use recovery codes, hashed short-lived challenges, ±1 time-step drift, and replay rejection via `last_used_step`. Failed password, MFA verification, and MFA management attempts share a fixed-window account/IP limiter persisted in Postgres (`rate_limit_buckets`) so limits apply across web replicas; successful sign-in clears the account bucket.
 - **Storage:** AES-256-GCM with a random 96-bit IV per file and 128-bit auth tag; storage paths are validated to stay inside `STORAGE_DIR`.
 - **Headers:** `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, restrictive `Permissions-Policy`; public handoff responses add `no-store`, `noindex`, `no-referrer`, and a strict CSP. Public handoff HTML escapes all clinician/automated text.
-- **Audit immutability:** PostgreSQL triggers reject updates/deletes on `override_events` and `audit_logs`. The public handoff only ever exposes the link ID and case ID, never the raw token.
+- **Audit immutability:** PostgreSQL triggers reject updates/deletes on `override_events` and `audit_logs`. The public handoff only ever exposes the link ID and case ID, never the raw token. Admin account changes (create, disable, password reset, MFA reset) append de-identified events (target user ID/role, actor ID) to `audit_logs`; passwords are never logged.
 - **PWA:** offline fallback page, manifest, and cache-first shell assets; API calls are never cached by the service worker.
 
 ### Known MVP limitations
 
-- Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC, facility admin console/UI, or self-service password reset yet — provision and disable accounts with `npm run db:clinician` (see **Clinician account management**) and add an admin console/SSO before a public clinical deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
+- Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC or email-based self-service password reset yet. Facility administrators (`admin` role) can manage accounts in-app at `/admin/clinicians`; use `npm run db:clinician` for bootstrapping the first admin or break-glass recovery (see **Clinician account management**). Add SSO and email reset before a large public clinical deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
 - The inference worker is a classical signal-processing pipeline tuned for clean synthetic strips; it is decision support, not a validated diagnostic model.
 - Encrypted image storage defaults to a local filesystem volume; set `STORAGE_BACKEND=postgres` (migration `0004_case_images.sql`) to keep AES-256-GCM ciphertext in the database across serverless/multi-instance deployments, or swap in object storage behind the same `storage.ts` interface.
 - Retention purge runs automatically via Vercel Cron (`apps/web/vercel.json` → `/api/internal/purge` with `CRON_SECRET`), the Docker entrypoint loop (`PURGE_INTERVAL_SECONDS`, default daily), or the self-hosted Node in-process scheduler; set `PURGE_SCHEDULER=off` and schedule `npm run db:purge` / the HTTP endpoint if you prefer external cron. The purge is concurrency-safe and only writes `case_purged` events for rows it actually deletes.

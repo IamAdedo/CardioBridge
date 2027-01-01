@@ -10,16 +10,18 @@ import {
   LogOut,
   ScanLine,
   ShieldCheck,
+  Users,
 } from "lucide-react";
 import type { SessionUser } from "@/lib/types";
 import { roleLabel } from "@/lib/clinical";
 import { BrandLockup } from "./BrandMark";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Dashboard", icon: LayoutDashboard, exact: true },
-  { href: "/capture", label: "Capture ECG", icon: ScanLine, exact: false },
-  { href: "/cases", label: "Cases", icon: FolderOpen, exact: false },
-  { href: "/security", label: "Security", icon: ShieldCheck, exact: false },
+  { href: "/", label: "Dashboard", icon: LayoutDashboard, exact: true, adminOnly: false },
+  { href: "/capture", label: "Capture ECG", icon: ScanLine, exact: false, adminOnly: false },
+  { href: "/cases", label: "Cases", icon: FolderOpen, exact: false, adminOnly: false },
+  { href: "/security", label: "Security", icon: ShieldCheck, exact: false, adminOnly: false },
+  { href: "/admin/clinicians", label: "Clinicians", icon: Users, exact: false, adminOnly: true },
 ];
 
 function initials(name: string): string {
@@ -40,6 +42,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
   const pathname = usePathname() ?? "/";
   const router = useRouter();
   const [loggingOut, setLoggingOut] = useState(false);
+  const navItems = NAV_ITEMS.filter((item) => !item.adminOnly || user.role === "admin");
 
   async function handleLogout() {
     setLoggingOut(true);
@@ -67,7 +70,7 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
         </div>
 
         <nav className="mt-6 flex flex-col gap-1" aria-label="Primary">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const active = isActive(pathname, item.href, item.exact);
             const Icon = item.icon;
             return (
@@ -140,10 +143,11 @@ export function AppShell({ user, children }: { user: SessionUser; children: Reac
       </div>
 
       <nav
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden"
+        style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
         aria-label="Mobile primary"
       >
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const active = isActive(pathname, item.href, item.exact);
           const Icon = item.icon;
           return (
