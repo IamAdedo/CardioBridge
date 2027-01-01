@@ -6,7 +6,9 @@ const { queryMock } = vi.hoisted(() => ({ queryMock: vi.fn() }));
 vi.mock("@/lib/db", () => ({ query: queryMock }));
 
 import {
+  decryptBuffer,
   deleteEncryptedImage,
+  encryptBuffer,
   isDatabaseStoragePath,
   readEncryptedImage,
   storeEncryptedImage,
@@ -15,11 +17,13 @@ import {
 describe("encrypted storage", () => {
   const originalBackend = process.env.STORAGE_BACKEND;
   const originalKey = process.env.STORAGE_ENCRYPTION_KEY;
+  const originalPreviousKey = process.env.STORAGE_ENCRYPTION_KEY_PREVIOUS;
 
   beforeEach(() => {
     queryMock.mockReset();
     process.env.STORAGE_BACKEND = "postgres";
     process.env.STORAGE_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
+    delete process.env.STORAGE_ENCRYPTION_KEY_PREVIOUS;
   });
 
   afterEach(() => {
@@ -27,6 +31,8 @@ describe("encrypted storage", () => {
     else process.env.STORAGE_BACKEND = originalBackend;
     if (originalKey === undefined) delete process.env.STORAGE_ENCRYPTION_KEY;
     else process.env.STORAGE_ENCRYPTION_KEY = originalKey;
+    if (originalPreviousKey === undefined) delete process.env.STORAGE_ENCRYPTION_KEY_PREVIOUS;
+    else process.env.STORAGE_ENCRYPTION_KEY_PREVIOUS = originalPreviousKey;
   });
 
   it("stores AES-256-GCM ciphertext in Postgres when STORAGE_BACKEND=postgres", async () => {
@@ -75,5 +81,24 @@ describe("encrypted storage", () => {
     queryMock.mockResolvedValue({ rows: [] });
     await deleteEncryptedImage(`db://cases/${caseId}.enc`);
     expect(queryMock).toHaveBeenCalledWith("delete from case_images where case_id = $1", [caseId]);
+  });
+
+  it("decrypts with the previous key during key rotation and encrypts with the current key", () => {
+    const oldKey = Buffer.alloc(32, 3).toString("base64");
+    const newKey = Buffer.alloc(32, 9).toString("base64");
+    const plaintext = Buffer.from("rotate-me");
+
+    process.env.STORAGE_ENCRYPTION_KEY = oldKey;
+    delete process.env.STORAGE_ENCRYPTION_KEY_PREVIOUS;
+    const oldCiphertext = encryptBuffer(plaintext);
+
+    process.env.STORAGE_ENCRYPTION_KEY = newKey;
+    process.env.STORAGE_ENCRYPTION_KEY_PREVIOUS = oldKey;
+    expect(decryptBuffer(oldCiphertext).equals(plaintext)).toBe(true);
+
+    const newCiphertext = encryptBuffer(plaintext);
+    delete process.env.STORAGE_ENCRYPTION_KEY_PREVIOUS;
+    expect(decryptBuffer(newCiphertext).equals(plaintext)).toBe(true);
+    expect(() => decryptBuffer(oldCiphertext)).toThrow("Unable to decrypt payload");
   });
 });

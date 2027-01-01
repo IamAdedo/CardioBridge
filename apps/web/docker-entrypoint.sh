@@ -31,4 +31,7 @@ else
 fi
 
 echo "[cardiobridge] starting web server on port ${PORT:-3000}..."
+# The entrypoint owns the purge loop in Docker; do not start the in-process
+# Next.js scheduler as well.
+export PURGE_SCHEDULER=entrypoint
 exec node server.js

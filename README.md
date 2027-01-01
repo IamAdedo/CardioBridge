@@ -22,7 +22,7 @@ Additional guarantees:
 - **Encrypted at rest** — redacted images are stored as AES-256-GCM ciphertext behind `apps/web/src/lib/storage.ts` (filesystem volume by default, or `STORAGE_BACKEND=postgres` / `case_images` for serverless hosts); a database row only stores the storage path.
 - **Immutable, de-identified audit trail** — sign-off writes per-field `override_events` (Confirm / Adjust / Reject with AI value, clinician value, and reason) plus an append-only `audit_logs` table. SQL triggers reject any `UPDATE`/`DELETE`. Audit history survives retention purges because `case_id` is intentionally not a foreign key.
 - **Expiring links** — tokens are 256-bit random, returned once, and only their SHA-256 hash is stored. Default TTL **24 h**, configurable 1–168 h, revocable immediately.
-- **Retention purge** — `db:purge` deletes expired case rows and encrypted image files while logging `case_purged` in the audit trail (default 30 days), and clears expired sessions, MFA challenges, and rate-limit buckets.
+- **Retention purge** — expired cases (and their encrypted image payloads, whether filesystem or Postgres-backed) are deleted while logging `case_purged` in the audit trail (default 30 days), along with expired sessions, MFA challenges, and rate-limit buckets. Scheduled automatically via Vercel Cron on Vercel, the Docker entrypoint loop in Compose, or the in-process scheduler on self-hosted Node servers; can also be run manually with `db:purge` or the protected `/api/internal/purge` endpoint.
 - **Two-factor authentication** — optional TOTP for every clinician account (enroll from **Security**). TOTP secrets are encrypted at rest with `STORAGE_ENCRYPTION_KEY`, recovery codes are stored as SHA-256 hashes and single-use, sign-in challenges are short-lived hashed tokens, and accepted time-steps are tracked to block code replay. Enrollment, challenge, failure, verification, recovery-code regeneration, and disable events are audited.
 
 ---
@@ -92,7 +92,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-The `web` entrypoint applies migrations, seeds the demo clinician automatically when `SEED_DEMO_CLINICIAN=true` (default), and runs the retention purge at boot and then every `PURGE_INTERVAL_SECONDS` (default 24 h; set `0` to disable).
+The `web` entrypoint applies migrations, seeds the demo clinician automatically when `SEED_DEMO_CLINICIAN=true` (default), and runs the retention purge at boot and then every `PURGE_INTERVAL_SECONDS` (default 24 h; set `0` to disable). The same retention logic supports both `STORAGE_BACKEND=filesystem` and `STORAGE_BACKEND=postgres`, and works when the stack is shared across a LAN (`WEB_PORT=3000` bound to the host).
 
 - App: <http://localhost:3000>
 - Demo clinician: `doctor@cardiobridge.local` / `demo1234` (facility `PHC-LAG-001`)
@@ -154,7 +154,8 @@ All variables live in `.env` (see `.env.example`):
 | `DATABASE_SSL` | auto | `false` for local Postgres, `true`/empty to auto-enable TLS for Neon |
 | `STORAGE_BACKEND` | `filesystem` | `filesystem` stores encrypted files under `STORAGE_DIR`; `postgres` stores AES-256-GCM ciphertext in `case_images` (recommended for serverless hosts such as Vercel) |
 | `STORAGE_DIR` | `./.data/storage` (relative to `apps/web`) | Where encrypted redacted images are stored when `STORAGE_BACKEND=filesystem` (use `/data/storage` in Docker) |
-| `STORAGE_ENCRYPTION_KEY` | none (dev fallback only) | 32-byte AES-256-GCM key, base64 or 64-char hex — **required in production** |
+| `STORAGE_ENCRYPTION_KEY` | none (dev fallback only) | 32-byte AES-256-GCM key, base64 or 64-char hex — **required in production**; encrypts case images and TOTP secrets |
+| `STORAGE_ENCRYPTION_KEY_PREVIOUS` | none | Old key accepted for decryption only during rotation; remove after `db:rotate-storage-key` succeeds |
 | `INFERENCE_URL` | `http://localhost:8000` | Inference worker base URL |
 | `INFERENCE_SHARED_SECRET` | dev placeholder | HMAC secret shared by web gateway and inference worker |
 | `INFERENCE_MODE` | `auto` | `auto` = real image analysis; `mock` = deterministic mock adapter for demos/TDD |
@@ -162,14 +163,105 @@ All variables live in `.env` (see `.env.example`):
 | `SESSION_TTL_DAYS` | `7` | Clinician session lifetime |
 | `MFA_CHALLENGE_TTL_SECONDS` | `300` | Lifetime of the challenge token issued between password and TOTP verification (minimum 60) |
 | `HANDOFF_TTL_HOURS` | `24` | Default handoff-link lifetime |
-| `RETENTION_DAYS` | `30` | Retention window used by `db:purge` and the Docker entrypoint purge loop |
-| `PURGE_INTERVAL_SECONDS` | `86400` (Docker) | Retention purge cadence in the container entrypoint; `0` disables |
+| `RETENTION_DAYS` | `30` | Retention window used by `db:purge`, the Docker entrypoint loop, the in-process scheduler, and `/api/internal/purge` |
+| `PURGE_INTERVAL_SECONDS` | `86400` | Retention purge cadence (seconds) for the Docker entrypoint loop and self-hosted Node scheduler; `0` disables both |
+| `PURGE_SCHEDULER` | `auto` | `auto` = in-process scheduler on self-hosted Node (skipped on Vercel and when the Docker entrypoint sets `entrypoint`); `off` = disable and use external cron; `entrypoint` = Docker entrypoint owns the loop |
+| `CRON_SECRET` | none | Bearer secret required by `GET/POST /api/internal/purge`; Vercel Cron sends it automatically as `Authorization: Bearer <CRON_SECRET>` when configured |
 | `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `300` | Failed sign-in window for brute-force protection (password, second factor, and MFA management) |
 | `LOGIN_RATE_LIMIT_ACCOUNT_MAX` | `8` | Failed attempts per account per window before `429` |
 | `LOGIN_RATE_LIMIT_IP_MAX` | `20` | Failed attempts per client IP per window before `429` |
-| `NEXT_PUBLIC_APP_URL` | `http://localhost:3000` | Public origin used for generated handoff URLs and cookie security |
+| `NEXT_PUBLIC_APP_URL` | `http://localhost:3000` | Public origin used for generated handoff URLs and cookie security; update to your custom HTTPS origin and redeploy when it changes |
+| `COOKIE_SECURE` | auto from `NEXT_PUBLIC_APP_URL` | Forces `Secure` session cookies on/off; leave auto for HTTPS origins |
 | `SEED_CLINICIAN_*`, `SEED_FACILITY_CODE` | demo values | Demo clinician seeded by `db:seed` |
 | `SEED_DEMO_CLINICIAN` | `false` (compose: `true`) | Whether the web container seeds the demo clinician at boot |
+
+---
+
+## Key and secret management
+
+Generate new values locally and write them straight into your secret store (`.env`, Docker secrets, or the Vercel project environment variables). Do not commit them or paste them into chat/logs.
+
+```bash
+# Storage encryption key: 32 random bytes, base64 (stored as 32-byte AES-256 key)
+openssl rand -base64 32
+
+# Inference shared secret and CRON_SECRET: 32 random bytes, hex
+openssl rand -hex 32
+```
+
+Node equivalents:
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+### `INFERENCE_SHARED_SECRET` (web gateway + inference worker)
+
+Both services must use the same value or uploads will fail the Privacy Gate proof check.
+
+1. Generate a new hex secret.
+2. Update it on the web deployment and the inference worker deployment:
+   - **Vercel:** update `INFERENCE_SHARED_SECRET` on both the web project (`cardiobridge`) and inference project (`cardiobridge-inference`) for Production (and Preview if used), then redeploy both projects.
+   - **Docker / local server:** update `INFERENCE_SHARED_SECRET` in `.env`, then `docker compose up -d --force-recreate web inference` (or restart both processes so they reload `.env`).
+3. Verify with a test capture/triage upload or `GET https://<inference-host>/health`. Existing cases and handoff links are unaffected.
+
+### `STORAGE_ENCRYPTION_KEY` (encrypted case images and TOTP secrets)
+
+This key encrypts redacted ECG payloads (`case_images` rows or files under `STORAGE_DIR`) and MFA secrets (`user_mfa.secret_ciphertext`). Rotate it with the previous-key fallback so data remains readable during the change:
+
+1. Generate a new base64 key.
+2. On all web instances, set `STORAGE_ENCRYPTION_KEY` to the **new** key and `STORAGE_ENCRYPTION_KEY_PREVIOUS` to the **old** key, then redeploy/restart. New writes use the new key; reads accept either key.
+   - **Vercel:** update both variables on the web project, then redeploy.
+   - **Docker / local server:** update `.env` (`STORAGE_ENCRYPTION_KEY_PREVIOUS` is passed through by `docker-compose.yml`), then recreate/restart the web service.
+3. Re-encrypt existing data to the new key (idempotent; prints counts only; exits non-zero if anything fails):
+   - **Local / self-hosted Node:** `npm --prefix apps/web run db:rotate-storage-key`
+   - **Docker Compose:** `docker compose exec web node /app/scripts/rotate-storage-key.mjs`
+   - **Vercel / Neon:** run the script from a trusted machine with the production `DATABASE_URL_DIRECT`, `STORAGE_ENCRYPTION_KEY` (new), and `STORAGE_ENCRYPTION_KEY_PREVIOUS` (old) in the process environment (and `DATABASE_SSL=true` or empty for Neon). For `STORAGE_BACKEND=postgres`, case images and MFA secrets live in Postgres; the script also re-encrypts any `.enc` files under `STORAGE_DIR` if present.
+4. Once the script reports no failures, remove `STORAGE_ENCRYPTION_KEY_PREVIOUS` and redeploy/restart.
+5. Verify an existing case image/PDF still renders and an MFA-enabled account can still complete sign-in.
+
+If you change `STORAGE_ENCRYPTION_KEY` without step 2's previous key or step 3's re-encryption, existing case images cannot be decrypted and MFA secrets cannot be read; there is no recovery without the old key. Never lose the current key unless you have rotated and verified first.
+
+### `CRON_SECRET` (retention purge endpoint)
+
+1. Generate a new hex secret.
+2. Update `CRON_SECRET` on the web deployment/environment; Docker and local servers only need it if you call `/api/internal/purge` directly (the Docker entrypoint and in-process scheduler do not use it).
+3. Redeploy/restart the web app. Vercel Cron sends the configured value automatically as `Authorization: Bearer <CRON_SECRET>` on each scheduled call. Update any external manual callers to the new secret.
+
+---
+
+## Retention purge scheduling
+
+Retention removes cases past `expires_at` or older than `RETENTION_DAYS` (default 30) plus their encrypted payloads, logs `case_purged` to the immutable audit trail, and deletes expired sessions, MFA challenges, and rate-limit buckets. `audit_logs` and `override_events` are never deleted.
+
+| Deployment | How purging runs | Configuration |
+|------------|------------------|---------------|
+| **Vercel** | Daily Vercel Cron invokes `GET /api/internal/purge` using `apps/web/vercel.json` (`0 3 * * *`, UTC). | Set `CRON_SECRET` on the web project. For a different cadence edit `apps/web/vercel.json` (respect your Vercel plan's cron limits). |
+| **Docker Compose / Docker host** | `apps/web/docker-entrypoint.sh` runs the purge at container boot and then every `PURGE_INTERVAL_SECONDS` (default `86400`), then starts the web server. This also covers a Docker stack shared over a LAN. | `PURGE_INTERVAL_SECONDS=86400` (set `0` to disable), `RETENTION_DAYS`, and any storage backend (`filesystem` or `postgres`). Entrypoint sets `PURGE_SCHEDULER=entrypoint` so the Next.js scheduler does not duplicate it. |
+| **Self-hosted Node / local LAN server** (`npm start`) | Next.js instrumentation starts an in-process scheduler at boot and every `PURGE_INTERVAL_SECONDS` when `PURGE_SCHEDULER=auto` (default) and not on Vercel. | `PURGE_SCHEDULER=auto` (or `off` to use external cron), `PURGE_INTERVAL_SECONDS`, `RETENTION_DAYS`. |
+| **External cron / systemd / Task Scheduler** | Set `PURGE_SCHEDULER=off` and run the CLI or the protected HTTP endpoint on your schedule. | `npm --prefix apps/web run db:purge`, `docker compose exec web node /app/scripts/purge-expired.mjs`, or `curl` with `Authorization: Bearer $CRON_SECRET`. |
+
+Manual/HTTP purge examples:
+
+```bash
+# Local/self-hosted CLI (loads .env)
+npm --prefix apps/web run db:purge
+
+# Docker Compose
+docker compose exec web node /app/scripts/purge-expired.mjs
+
+# HTTP endpoint (same handler used by Vercel Cron); works on any deployment with CRON_SECRET set
+curl -fsS -H "Authorization: Bearer $CRON_SECRET" https://cardiobridge.vercel.app/api/internal/purge
+```
+
+Example external crontab for a bare-metal/LAN server (with `PURGE_SCHEDULER=off`):
+
+```cron
+0 3 * * * cd /opt/CardioBridge && npm --prefix apps/web run db:purge >> /var/log/cardiobridge-purge.log 2>&1
+```
+
+On a LAN-hosted server without Docker, set `NEXT_PUBLIC_APP_URL=http://<lan-ip>:3000` (and `COOKIE_SECURE=false` if served over plain HTTP) so generated handoff links resolve for other devices on the network, and restart the app after changes.
 
 ---
 
@@ -208,7 +300,7 @@ npm run test:web
 npm run test:inference
 ```
 
-- Web: **82 tests** across 10 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage tests (`storage.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
+- Web: **85 tests** across 11 files (`apps/web/tests/`). Includes brute-force window/store tests (`rate-limit.test.ts`, `rate-limit-store.test.ts`), Postgres encrypted storage + key-rotation tests (`storage.test.ts`), retention purge/auth tests (`retention.test.ts`), and TOTP/RFC 6238/recovery-code/secret-encryption tests (`mfa.test.ts`).
 - Inference: **66 tests** (`services/inference/tests/`).
 
 Redaction-aware inference: the client burns black redaction bars into the image before upload. The quality gate and ECG trace extractor explicitly mask those thick solid-black blocks, so headers/footers do not trigger a false border-clipping failure, skew the blur/glare metrics, or get mistaken for the rhythm strip. Thin waveform lines touching the edge still fail clipping (`test_client_redaction_boxes_do_not_trigger_false_border_clipping`, `test_redaction_boxes_do_not_mask_real_border_clipping`, `test_thin_black_border_line_still_counts_as_clipping`).
@@ -266,6 +358,7 @@ npm run build
 | `POST /api/cases/[id]/handoff/[linkId]/revoke` | session | Revoke a link |
 | `GET /handoff/[token]` | public token | Read-only consult page; `404`/`410` when inactive |
 | `GET /handoff/[token]/image` | public token | Redacted ECG bytes; `404`/`410` plain-text denial before any storage read |
+| `GET/POST /api/internal/purge` | `Authorization: Bearer <CRON_SECRET>` | Runs the retention purge (used by Vercel Cron; returns counts as JSON, `503` if unconfigured, `401` on bad auth) |
 | `GET /health` (inference) | internal | Worker health |
 
 Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation`, `redaction_confirmed_at`; header `X-Redaction-Proof`).
@@ -288,4 +381,5 @@ Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation
 - Demo seeding and single-facility scoping (`facility_code`); there is no SSO/SAML/OIDC, facility admin console, or self-service password reset yet — add those before a public deployment. TOTP MFA is available per account from **Security**. Brute-force protection (sign-in, MFA, and MFA management) is a Postgres-backed fixed-window limiter (`LOGIN_RATE_LIMIT_*`, migration `0003_rate_limits.sql`), shared across replicas and purged with retention; add an edge WAF/Redis limiter for higher-volume deployments.
 - The inference worker is a classical signal-processing pipeline tuned for clean synthetic strips; it is decision support, not a validated diagnostic model.
 - Encrypted image storage defaults to a local filesystem volume; set `STORAGE_BACKEND=postgres` (migration `0004_case_images.sql`) to keep AES-256-GCM ciphertext in the database across serverless/multi-instance deployments, or swap in object storage behind the same `storage.ts` interface.
-- The Docker entrypoint schedules retention purge automatically (`PURGE_INTERVAL_SECONDS`, default daily). For non-Docker deployments schedule `npm run db:purge` with cron or your platform's job runner; the script is concurrency-safe and only writes `case_purged` events for rows it actually deletes.
+- Retention purge runs automatically via Vercel Cron (`apps/web/vercel.json` → `/api/internal/purge` with `CRON_SECRET`), the Docker entrypoint loop (`PURGE_INTERVAL_SECONDS`, default daily), or the self-hosted Node in-process scheduler; set `PURGE_SCHEDULER=off` and schedule `npm run db:purge` / the HTTP endpoint if you prefer external cron. The purge is concurrency-safe and only writes `case_purged` events for rows it actually deletes.
+- The seeded demo clinician (`doctor@cardiobridge.local` / `demo1234`) is intended for demos only — remove it or replace it with a real bootstrap credential before holding real patient data.
