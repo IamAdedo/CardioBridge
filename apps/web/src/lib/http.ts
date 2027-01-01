@@ -15,11 +15,17 @@ export function jsonOk<T>(data: T, status = 200): NextResponse {
   });
 }
 
-export function jsonError(status: number, code: string, message: string, details?: unknown): NextResponse {
+export function jsonError(
+  status: number,
+  code: string,
+  message: string,
+  details?: unknown,
+  extraHeaders?: Record<string, string>,
+): NextResponse {
   const body: ApiErrorBody = { error: { code, message, ...(details !== undefined ? { details } : {}) } };
   return NextResponse.json(body, {
     status,
-    headers: { "Cache-Control": "no-store" },
+    headers: { "Cache-Control": "no-store", ...(extraHeaders ?? {}) },
   });
 }
 
