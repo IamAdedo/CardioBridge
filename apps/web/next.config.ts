@@ -25,7 +25,10 @@ if (fs.existsSync(rootEnvPath)) {
 }
 
 const nextConfig: NextConfig = {
-  output: "standalone",
+  // Standalone output is only needed by the Docker image (built with
+  // NEXT_OUTPUT_STANDALONE=1). Local `next build && next start` stays on the
+  // regular server so it runs without standalone-mode warnings.
+  ...(process.env.NEXT_OUTPUT_STANDALONE === "1" ? { output: "standalone" as const } : {}),
   poweredByHeader: false,
   reactStrictMode: true,
   serverExternalPackages: ["pg", "sharp", "pdf-lib"],

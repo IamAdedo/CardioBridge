@@ -5,7 +5,8 @@
 //
 //   npm --prefix apps/web run test:browser
 //
-// Uses the installed Chrome/Chromium via Playwright (no browser download required).
+// By default uses installed Chrome via Playwright (no browser download required);
+// set PLAYWRIGHT_CHANNEL=bundled to use Playwright's downloaded Chromium instead.
 
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -84,8 +85,11 @@ async function signOff(page, notes) {
   await page.getByRole("button", { name: /Download consult PDF/ }).waitFor({ timeout: 15_000 });
 }
 
+// PLAYWRIGHT_CHANNEL=chrome (default) drives installed Chrome; `bundled` uses
+// the Playwright-managed Chromium (CI installs it with `playwright install`).
+const browserChannel = process.env.PLAYWRIGHT_CHANNEL || "chrome";
 const browser = await chromium.launch({
-  channel: process.env.PLAYWRIGHT_CHANNEL || "chrome",
+  ...(browserChannel === "bundled" ? {} : { channel: browserChannel }),
   headless: true,
 });
 const diagnostics = [];

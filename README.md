@@ -91,7 +91,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-The `web` entrypoint applies migrations and seeds the demo clinician automatically when `SEED_DEMO_CLINICIAN=true` (default).
+The `web` entrypoint applies migrations, seeds the demo clinician automatically when `SEED_DEMO_CLINICIAN=true` (default), and runs the retention purge at boot and then every `PURGE_INTERVAL_SECONDS` (default 24 h; set `0` to disable).
 
 - App: <http://localhost:3000>
 - Demo clinician: `doctor@cardiobridge.local` / `demo1234` (facility `PHC-LAG-001`)
@@ -159,7 +159,11 @@ All variables live in `.env` (see `.env.example`):
 | `INFERENCE_TIMEOUT_MS` | `12000` | Gateway timeout for inference calls (target p95 < 8 s) |
 | `SESSION_TTL_DAYS` | `7` | Clinician session lifetime |
 | `HANDOFF_TTL_HOURS` | `24` | Default handoff-link lifetime |
-| `RETENTION_DAYS` | `30` | Retention window used by `db:purge` |
+| `RETENTION_DAYS` | `30` | Retention window used by `db:purge` and the Docker entrypoint purge loop |
+| `PURGE_INTERVAL_SECONDS` | `86400` (Docker) | Retention purge cadence in the container entrypoint; `0` disables |
+| `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `300` | Failed sign-in window for brute-force protection |
+| `LOGIN_RATE_LIMIT_ACCOUNT_MAX` | `8` | Failed sign-ins per account per window before `429` |
+| `LOGIN_RATE_LIMIT_IP_MAX` | `20` | Failed sign-ins per client IP per window before `429` |
 | `NEXT_PUBLIC_APP_URL` | `http://localhost:3000` | Public origin used for generated handoff URLs and cookie security |
 | `SEED_CLINICIAN_*`, `SEED_FACILITY_CODE` | demo values | Demo clinician seeded by `db:seed` |
 | `SEED_DEMO_CLINICIAN` | `false` (compose: `true`) | Whether the web container seeds the demo clinician at boot |
@@ -201,7 +205,7 @@ npm run test:web
 npm run test:inference
 ```
 
-- Web: **51 tests** across 6 files (`apps/web/tests/`).
+- Web: **59 tests** across 7 files (`apps/web/tests/`). Includes brute-force protection tests (`rate-limit.test.ts`).
 - Inference: **66 tests** (`services/inference/tests/`).
 
 Redaction-aware inference: the client burns black redaction bars into the image before upload. The quality gate and ECG trace extractor explicitly mask those thick solid-black blocks, so headers/footers do not trigger a false border-clipping failure, skew the blur/glare metrics, or get mistaken for the rhythm strip. Thin waveform lines touching the edge still fail clipping (`test_client_redaction_boxes_do_not_trigger_false_border_clipping`, `test_redaction_boxes_do_not_mask_real_border_clipping`, `test_thin_black_border_line_still_counts_as_clipping`).
@@ -213,7 +217,9 @@ Real-browser smoke test (Playwright driving installed Chrome — no browser down
 npm run test:browser
 ```
 
-Covers **45 checks** through the browser UI: login, capture/redaction/attestation gating, quality-gated upload, review + sign-off lock, PDF download, active/revoked/unknown handoff access (410/404 with zero image bytes), AF override flow (adjust HR, dismiss flag, override tier), quality-failure recapture UI, and the case worklist. Artifacts land in `apps/web/.data/browser/`. Override `BROWSER_TEST_BASE_URL`, `PLAYWRIGHT_CHANNEL`, or `SEED_CLINICIAN_*` via env if needed.
+Covers **45 checks** through the browser UI: login, capture/redaction/attestation gating, quality-gated upload, review + sign-off lock, PDF download, active/revoked/unknown handoff access (410/404 with zero image bytes), AF override flow (adjust HR, dismiss flag, override tier), quality-failure recapture UI, and the case worklist. Artifacts land in `apps/web/.data/browser/`. Override `BROWSER_TEST_BASE_URL`, `SEED_CLINICIAN_*`, or `PLAYWRIGHT_CHANNEL` via env if needed; set `PLAYWRIGHT_CHANNEL=bundled` to use Playwright's downloaded Chromium instead of system Chrome.
+
+CI (`.github/workflows/ci.yml`) runs three jobs on push/PR: inference pytest, web Vitest + typecheck + production build + Postgres migration/seed, and the real-browser E2E against a live Postgres + inference + web stack (bundled Chromium).
 
 Verified against Neon managed Postgres (PG 17, eu-central-1): migrations + seed via direct URL, runtime via pooled URL with TLS, all unit suites and the browser smoke flow green.
 
@@ -230,7 +236,7 @@ npm run build
 
 | Method & path | Auth | Purpose |
 |---------------|------|---------|
-| `POST /api/auth/login` | public | Credential login (scrypt verify), sets `HttpOnly`, `SameSite=Lax` `cb_session` cookie (SHA-256 hash stored in `sessions`) |
+| `POST /api/auth/login` | public | Credential login (scrypt verify), sets `HttpOnly`, `SameSite=Lax` `cb_session` cookie (SHA-256 hash stored in `sessions`). Failed attempts are rate-limited per account and IP; over-limit returns `429` with `Retry-After` and an immutable `login_rate_limited` audit event |
 | `POST /api/auth/logout` | session | Revokes current session |
 | `GET /api/me` | session | Current clinician |
 | `GET /api/cases` | session | Facility case summaries |
@@ -262,7 +268,7 @@ Inference endpoint: `POST /v1/triage` (multipart `image`, `redaction_attestation
 
 ### Known MVP limitations
 
-- Demo seeding, single-facility scoping (`facility_code`), and no rate limiting / MFA yet — add these before a public deployment.
+- Demo seeding, single-facility scoping (`facility_code`), and no MFA yet — add MFA and SSO before a public deployment. Sign-in brute-force protection is an in-process fixed-window limiter (`LOGIN_RATE_LIMIT_*`); multiple replicas need a shared store (Redis/WAF) behind the same interface.
 - The inference worker is a classical signal-processing pipeline tuned for clean synthetic strips; it is decision support, not a validated diagnostic model.
 - Encrypted image storage is a local filesystem volume; swap in object storage with the same interface for multi-instance deployments.
-- Retention purge is a runnable script, not an in-process scheduler — schedule it with cron or your platform's job runner.
+- The Docker entrypoint schedules retention purge automatically (`PURGE_INTERVAL_SECONDS`, default daily). For non-Docker deployments schedule `npm run db:purge` with cron or your platform's job runner; the script is concurrency-safe and only writes `case_purged` events for rows it actually deletes.
