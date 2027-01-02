@@ -1,0 +1,204 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertTriangle, History, Loader2, RefreshCw } from "lucide-react";
+import type { AuditEventView } from "@/lib/audit";
+import { auditEventLabel } from "@/lib/audit-labels";
+import { formatUtc, roleLabel } from "@/lib/clinical";
+
+interface ApiErrorShape {
+  error?: { code?: string; message?: string };
+}
+
+function errorMessage(payload: unknown, fallback: string): string {
+  if (payload && typeof payload === "object") {
+    const err = (payload as ApiErrorShape).error;
+    if (err && typeof err.message === "string") return err.message;
+  }
+  return fallback;
+}
+
+function formatMetadataValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value === null) return "null";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+const PAGE_SIZE = 25;
+
+export function CaseActivityPanel({ caseId }: { caseId: string }) {
+  const [events, setEvents] = useState<AuditEventView[] | null>(null);
+  const [nextBefore, setNextBefore] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const requestSeq = useRef(0);
+
+  const load = useCallback(
+    async (before?: string) => {
+      const seq = ++requestSeq.current;
+      const append = Boolean(before);
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+        setNextBefore(null);
+      }
+      setError(null);
+
+      const params = new URLSearchParams({ limit: String(PAGE_SIZE) });
+      if (before) params.set("before", before);
+
+      try {
+        const response = await fetch(`/api/cases/${caseId}/activity?${params.toString()}`, {
+          cache: "no-store",
+        });
+        const payload = (await response.json().catch(() => null)) as
+          | ({ events?: AuditEventView[]; next_before?: string | null } & ApiErrorShape)
+          | null;
+        if (seq !== requestSeq.current) return;
+        if (!response.ok || !payload || !Array.isArray(payload.events)) {
+          setError(errorMessage(payload, "Unable to load case activity right now."));
+          return;
+        }
+        setEvents((current) => (append ? [...(current ?? []), ...payload.events!] : payload.events!));
+        setNextBefore(payload.next_before ?? null);
+      } catch {
+        if (seq !== requestSeq.current) return;
+        setError("Network error. Unable to load case activity.");
+      } finally {
+        if (seq === requestSeq.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [caseId],
+  );
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return (
+    <section className="cb-card overflow-hidden" aria-labelledby="case-activity-heading" data-testid="case-activity">
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-slate-100 px-5 py-4">
+        <div className="flex items-start gap-3">
+          <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600">
+            <History className="h-4 w-4" aria-hidden="true" />
+          </span>
+          <div>
+            <h2 id="case-activity-heading" className="text-[15px] font-bold tracking-tight text-slate-900">
+              Case activity
+            </h2>
+            <p className="mt-0.5 max-w-2xl text-[12px] leading-relaxed text-slate-500">
+              Immutable, de-identified trail for this case — capture, sign-off, PDF exports, and handoff link
+              access and revocation. Records cannot be edited or deleted.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void load()}
+          disabled={loading}
+          className="cb-focus inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-[12px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-60"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+          Refresh
+        </button>
+      </div>
+
+      {error ? (
+        <div
+          role="alert"
+          className="mx-5 mt-4 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-[12px] font-medium text-red-800"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          {error}
+        </div>
+      ) : null}
+
+      {loading && !events ? (
+        <div className="flex items-center gap-2 px-5 py-6 text-[12.5px] text-slate-500">
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          Loading case activity…
+        </div>
+      ) : !events || events.length === 0 ? (
+        <p className="px-5 py-6 text-[12.5px] text-slate-500">No activity recorded for this case yet.</p>
+      ) : (
+        <>
+          <ul className="divide-y divide-slate-100">
+            {events.map((event) => {
+              const metadata = Object.entries(event.metadata ?? {});
+              return (
+                <li
+                  key={event.id}
+                  data-testid="case-activity-row"
+                  data-event-type={event.event_type}
+                  className="px-5 py-3.5"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-bold text-slate-900">
+                      {auditEventLabel(event.event_type)}
+                    </span>
+                    <code className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-600">
+                      {event.event_type}
+                    </code>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-slate-500">
+                    <span>{formatUtc(event.created_at)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {event.actor_name
+                        ? `${event.actor_name}${event.actor_role ? ` (${roleLabel(event.actor_role)})` : ""}`
+                        : "Public handoff / system"}
+                    </span>
+                  </div>
+                  {metadata.length > 0 ? (
+                    <details className="mt-2 text-[11.5px] text-slate-500">
+                      <summary className="cb-focus cursor-pointer select-none font-semibold text-slate-600">
+                        Details ({metadata.length})
+                      </summary>
+                      <dl className="mt-2 grid gap-x-4 gap-y-1 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 sm:grid-cols-[minmax(110px,auto)_1fr]">
+                        {metadata.map(([key, value]) => (
+                          <div key={key} className="contents">
+                            <dt className="font-mono text-[10.5px] font-semibold text-slate-500">{key}</dt>
+                            <dd className="break-all font-mono text-[10.5px] text-slate-700">
+                              {formatMetadataValue(value)}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </details>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-3">
+            <p className="text-[11.5px] text-slate-500">
+              Showing {events.length} event{events.length === 1 ? "" : "s"}
+              {nextBefore ? " · older events available" : ""}
+            </p>
+            {nextBefore ? (
+              <button
+                type="button"
+                onClick={() => void load(nextBefore)}
+                disabled={loadingMore}
+                className="cb-focus inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-[12px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              >
+                {loadingMore ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
+                {loadingMore ? "Loading…" : "Load older events"}
+              </button>
+            ) : null}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}

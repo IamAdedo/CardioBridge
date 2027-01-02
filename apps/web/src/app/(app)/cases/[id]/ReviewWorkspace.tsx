@@ -42,6 +42,7 @@ import type {
   VerifiedPayload,
 } from "@/lib/types";
 import { INTERVAL_BOUNDS } from "@/lib/verification";
+import { CaseActivityPanel } from "./CaseActivityPanel";
 import { HandoffPanel } from "./HandoffPanel";
 import { QualityPanel } from "./QualityPanel";
 
@@ -1045,6 +1046,8 @@ export function ReviewWorkspace({ initialCase, user }: { initialCase: CaseRow; u
       </section>
 
       <HandoffPanel caseId={caseData.id} signedOff={locked} />
+
+      <CaseActivityPanel caseId={caseData.id} />
     </div>
   );
 }

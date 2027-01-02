@@ -40,6 +40,7 @@ export type AuditQueryValidation =
   | { ok: false; message: string };
 
 const EVENT_TYPE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+const CASE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BIGINT_MAX = 9223372036854775807n;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -138,6 +139,61 @@ export async function listFacilityAuditEvents(
       order by a.id desc
       limit $4`,
     [actor.facility_code, eventType, before, limit + 1],
+  );
+
+  const hasMore = result.rows.length > limit;
+  const pageRows = hasMore ? result.rows.slice(0, limit) : result.rows;
+  const events = pageRows.map((row) => ({
+    id: row.id,
+    case_id: row.case_id,
+    actor_id: row.actor_id,
+    actor_name: row.actor_name,
+    actor_role: row.actor_role,
+    event_type: row.event_type,
+    metadata: row.metadata ?? {},
+    created_at: new Date(row.created_at).toISOString(),
+  }));
+
+  return {
+    events,
+    next_before: hasMore && events.length > 0 ? events[events.length - 1].id : null,
+  };
+}
+
+/**
+ * Immutable activity trail for a single case. Callers must already have verified
+ * that the authenticated user's facility owns the case (for example via getCaseForUser).
+ */
+export async function listCaseAuditEvents(
+  caseId: string,
+  input: { event_type?: unknown; before?: unknown; limit?: unknown },
+): Promise<AuditEventPage> {
+  if (!CASE_ID_PATTERN.test(caseId)) {
+    throw new AuditError(404, "not_found", "Case not found.");
+  }
+  const validation = validateAuditQuery(input);
+  if (!validation.ok) {
+    throw new AuditError(400, "invalid_request", validation.message);
+  }
+  const { eventType, before, limit } = validation.value;
+
+  const result = await query<AuditRow>(
+    `select a.id::text as id,
+            a.case_id,
+            a.actor_id,
+            a.event_type,
+            a.metadata,
+            a.created_at,
+            u.full_name as actor_name,
+            u.role as actor_role
+       from audit_logs a
+       left join users u on u.id = a.actor_id
+      where a.case_id = $1
+        and ($2::text is null or a.event_type = $2)
+        and ($3::bigint is null or a.id < $3)
+      order by a.id desc
+      limit $4`,
+    [caseId, eventType, before, limit + 1],
   );
 
   const hasMore = result.rows.length > limit;

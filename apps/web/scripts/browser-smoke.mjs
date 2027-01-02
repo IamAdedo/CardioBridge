@@ -289,6 +289,30 @@ try {
     );
     await publicContext.close();
     publicContext = null;
+
+    await page.goto(`${BASE}/cases/${normalCaseId}`, { waitUntil: "networkidle" });
+    await page.locator('[data-testid="case-activity"]').waitFor({ timeout: 15_000 });
+    await page.waitForFunction(
+      () => document.querySelectorAll('[data-testid="case-activity-row"]').length >= 5,
+      undefined,
+      { timeout: 15_000 },
+    );
+    const activityTypes = await page
+      .locator('[data-testid="case-activity-row"]')
+      .evaluateAll((rows) => rows.map((row) => row.getAttribute("data-event-type")));
+    check(
+      "case activity lists capture, sign-off, and handoff events",
+      ["case_created", "case_signed_off", "pdf_exported", "handoff_created", "handoff_viewed", "handoff_revoked"].every(
+        (type) => activityTypes.includes(type),
+      ),
+      activityTypes.join(","),
+    );
+    const viewedRow = page.locator('[data-testid="case-activity-row"][data-event-type="handoff_viewed"]').first();
+    check(
+      "case activity attributes public handoff access",
+      /Public handoff/.test(await viewedRow.innerText()),
+    );
+    await page.screenshot({ path: path.join(artifactDir, "04b-case-activity.png"), fullPage: true });
   }
 
   console.log("\n[6] Clinician override flow in UI (AF irregular: adjust + dismiss flag + tier override)");
