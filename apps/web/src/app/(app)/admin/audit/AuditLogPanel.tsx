@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Loader2, RefreshCw, ScrollText } from "lucide-react";
+import { AlertTriangle, Download, Loader2, RefreshCw, ScrollText } from "lucide-react";
 import type { AuditEventView } from "@/lib/audit";
 import { auditEventLabel, AUDIT_EVENT_OPTIONS } from "@/lib/audit-labels";
 import { formatUtc, roleLabel, shortCaseId } from "@/lib/clinical";
@@ -37,7 +37,9 @@ export function AuditLogPanel({ facilityCode }: { facilityCode: string }) {
   const [filter, setFilter] = useState("all");
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const requestSeq = useRef(0);
 
   const load = useCallback(
@@ -86,6 +88,48 @@ export function AuditLogPanel({ facilityCode }: { facilityCode: string }) {
     void load();
   }, [load]);
 
+  async function handleExport() {
+    if (exporting) return;
+    setExporting(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const params = new URLSearchParams();
+      if (filter !== "all") params.set("event_type", filter);
+      const query = params.toString();
+      const response = await fetch(`/api/admin/audit/export${query ? `?${query}` : ""}`, {
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => null)) as ApiErrorShape | null;
+        throw new Error(errorMessage(payload, "Unable to export the audit trail."));
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const match = /filename="([^"]+)"/.exec(disposition);
+      const filename = match?.[1] ?? `cardiobridge-audit-${facilityCode}.csv`;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const truncated = response.headers.get("x-audit-export-truncated") === "true";
+      const rowCount = Math.max(0, (await blob.text()).split("\r\n").filter(Boolean).length - 1);
+      setNotice(
+        truncated
+          ? `Exported ${rowCount} events (capped at 5,000) to ${filename}.`
+          : `Exported ${rowCount} event${rowCount === 1 ? "" : "s"} to ${filename}.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to export the audit trail.");
+    } finally {
+      setExporting(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -114,6 +158,16 @@ export function AuditLogPanel({ facilityCode }: { facilityCode: string }) {
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           {error}
+        </div>
+      ) : null}
+
+      {notice ? (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-xl border border-teal-100 bg-teal-50 px-4 py-3 text-[12.5px] font-medium text-teal-900"
+        >
+          <Download className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          {notice}
         </div>
       ) : null}
 
@@ -147,6 +201,20 @@ export function AuditLogPanel({ facilityCode }: { facilityCode: string }) {
                 ))}
               </select>
             </div>
+            <button
+              type="button"
+              onClick={() => void handleExport()}
+              disabled={exporting || (loading && !events)}
+              title="Download matching events as CSV (up to 5,000 rows)"
+              className="cb-focus inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-[12px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              {exporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {exporting ? "Exporting…" : "Export CSV"}
+            </button>
             <button
               type="button"
               onClick={() => void load()}

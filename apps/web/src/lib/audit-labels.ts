@@ -33,6 +33,7 @@ export const AUDIT_EVENT_LABELS: Record<string, string> = {
   password_change_rate_limited: "Password change rate limited",
   session_revoked: "Session signed out",
   sessions_revoked: "Other sessions signed out",
+  audit_exported: "Audit trail exported",
   clinician_created: "Clinician account created",
   clinician_disabled: "Clinician disabled",
   clinician_password_reset: "Clinician password reset",

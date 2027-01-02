@@ -6,7 +6,10 @@ const { queryMock } = vi.hoisted(() => ({ queryMock: vi.fn() }));
 vi.mock("@/lib/db", () => ({ query: queryMock }));
 
 import {
+  AUDIT_EXPORT_MAX_ROWS,
   AuditError,
+  auditEventsToCsv,
+  exportFacilityAuditEvents,
   listCaseAuditEvents,
   listFacilityAuditEvents,
   validateAuditQuery,
@@ -184,6 +187,137 @@ describe("listFacilityAuditEvents", () => {
       listFacilityAuditEvents(ADMIN, { limit: "999" }),
     ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
     expect(queryMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("exportFacilityAuditEvents", () => {
+  beforeEach(() => {
+    queryMock.mockReset();
+  });
+
+  it("rejects non-admin callers before querying the database", async () => {
+    await expect(exportFacilityAuditEvents(DOCTOR, {})).rejects.toMatchObject({
+      status: 403,
+      code: "forbidden",
+    });
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid event filters", async () => {
+    await expect(
+      exportFacilityAuditEvents(ADMIN, { event_type: "Bad Type" }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("scopes to the admin facility and returns events with a truncation flag", async () => {
+    const createdAt = new Date("2027-01-02T09:00:00.000Z");
+    const rows = Array.from({ length: AUDIT_EXPORT_MAX_ROWS + 1 }, (_, index) => ({
+      id: String(AUDIT_EXPORT_MAX_ROWS + 1 - index),
+      case_id: null,
+      actor_id: ADMIN.id,
+      actor_name: "Facility Admin",
+      actor_role: "admin",
+      event_type: "clinician_login",
+      metadata: {},
+      created_at: createdAt,
+    }));
+    queryMock.mockResolvedValue({ rows, rowCount: rows.length });
+
+    const result = await exportFacilityAuditEvents(ADMIN, { event_type: " clinician_login " });
+
+    const [sql, params] = queryMock.mock.calls[0];
+    expect(String(sql)).toContain(
+      "coalesce(c.facility_code, u.facility_code, a.metadata->>'facility_code') = $1",
+    );
+    expect(String(sql)).toContain("order by a.id desc");
+    expect(String(sql)).toContain("limit $3");
+    expect(params).toEqual(["PHC-LAG-001", "clinician_login", AUDIT_EXPORT_MAX_ROWS + 1]);
+    expect(result.truncated).toBe(true);
+    expect(result.events).toHaveLength(AUDIT_EXPORT_MAX_ROWS);
+    expect(result.events[0]).toMatchObject({
+      id: String(AUDIT_EXPORT_MAX_ROWS + 1),
+      event_type: "clinician_login",
+      created_at: createdAt.toISOString(),
+    });
+  });
+
+  it("reports truncated false when all matching events fit", async () => {
+    queryMock.mockResolvedValue({
+      rows: [
+        {
+          id: "7",
+          case_id: null,
+          actor_id: ADMIN.id,
+          actor_name: "Facility Admin",
+          actor_role: "admin",
+          event_type: "audit_exported",
+          metadata: null,
+          created_at: new Date("2027-01-02T09:00:00.000Z"),
+        },
+      ],
+      rowCount: 1,
+    });
+
+    const result = await exportFacilityAuditEvents(ADMIN, {});
+    expect(result.truncated).toBe(false);
+    expect(result.events).toHaveLength(1);
+    expect(result.events[0].metadata).toEqual({});
+  });
+});
+
+describe("auditEventsToCsv", () => {
+  it("writes a header even when there are no events", () => {
+    expect(auditEventsToCsv([])).toBe(
+      '"id","created_at","event_type","case_id","actor_id","actor_name","actor_role","metadata"\r\n',
+    );
+  });
+
+  it("serializes fields with RFC 4180 quoting and metadata JSON", () => {
+    const csv = auditEventsToCsv([
+      {
+        id: "12",
+        case_id: "case-1",
+        actor_id: "actor-1",
+        actor_name: 'Dr. "Ada", Okafor',
+        actor_role: "junior_doctor",
+        event_type: "case_signed_off",
+        metadata: { note: 'comma, quote " and newline\nend', count: 2 },
+        created_at: "2027-01-02T09:00:00.000Z",
+      },
+    ]);
+    const lines = csv.split("\r\n").filter(Boolean);
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain('"Dr. ""Ada"", Okafor"');
+    expect(lines[1]).toContain('"{""note"":""comma, quote \\"" and newline\\nend"",""count"":2}"');
+  });
+
+  it("neutralizes spreadsheet formula triggers in cells", () => {
+    const base = {
+      case_id: null,
+      actor_id: null,
+      actor_role: null,
+      event_type: "clinician_login",
+      metadata: { plus: "+1+1", minus: "-2+3", at: "@SUM(A1)" },
+      created_at: "2027-01-02T09:00:00.000Z",
+    };
+    const csv = auditEventsToCsv([
+      {
+        ...base,
+        id: "1",
+        actor_name: '=HYPERLINK("http://evil.example")',
+      },
+      { ...base, id: "2", actor_name: "+CMD()" },
+      { ...base, id: "3", actor_name: "-2+3" },
+      { ...base, id: "4", actor_name: "@SUM(A1)" },
+    ]);
+    expect(csv).toContain('"\'=HYPERLINK(""http://evil.example"")"');
+    expect(csv).toContain('"\'+CMD()"');
+    expect(csv).toContain('"\'-2+3"');
+    expect(csv).toContain('"\'@SUM(A1)"');
+    expect(csv).toContain('""plus"":""+1+1""');
+    expect(csv).not.toContain(',"=HYPERLINK');
+    expect(csv).not.toContain(',"@SUM(A1)",');
   });
 });
 

@@ -17,6 +17,13 @@ export interface AuditEventPage {
   next_before: string | null;
 }
 
+export interface AuditExportResult {
+  events: AuditEventView[];
+  truncated: boolean;
+}
+
+export const AUDIT_EXPORT_MAX_ROWS = 5000;
+
 export interface AuditQuery {
   eventType: string | null;
   before: string | null;
@@ -106,6 +113,19 @@ interface AuditRow {
   created_at: Date;
 }
 
+function mapAuditRow(row: AuditRow): AuditEventView {
+  return {
+    id: row.id,
+    case_id: row.case_id,
+    actor_id: row.actor_id,
+    actor_name: row.actor_name,
+    actor_role: row.actor_role,
+    event_type: row.event_type,
+    metadata: row.metadata ?? {},
+    created_at: new Date(row.created_at).toISOString(),
+  };
+}
+
 /**
  * Facility-scoped audit trail for administrators. Events are attributed to a facility
  * through their case or actor; unauthenticated global events with neither are not exposed.
@@ -143,21 +163,90 @@ export async function listFacilityAuditEvents(
 
   const hasMore = result.rows.length > limit;
   const pageRows = hasMore ? result.rows.slice(0, limit) : result.rows;
-  const events = pageRows.map((row) => ({
-    id: row.id,
-    case_id: row.case_id,
-    actor_id: row.actor_id,
-    actor_name: row.actor_name,
-    actor_role: row.actor_role,
-    event_type: row.event_type,
-    metadata: row.metadata ?? {},
-    created_at: new Date(row.created_at).toISOString(),
-  }));
+  const events = pageRows.map(mapAuditRow);
 
   return {
     events,
     next_before: hasMore && events.length > 0 ? events[events.length - 1].id : null,
   };
+}
+
+/**
+ * Facility-scoped audit events for CSV export, ordered newest first and capped at
+ * AUDIT_EXPORT_MAX_ROWS. `truncated` is true when more matching events exist.
+ */
+export async function exportFacilityAuditEvents(
+  actor: SessionUser,
+  input: { event_type?: unknown },
+): Promise<AuditExportResult> {
+  assertAdmin(actor);
+  const validation = validateAuditQuery({ event_type: input.event_type });
+  if (!validation.ok) {
+    throw new AuditError(400, "invalid_request", validation.message);
+  }
+  const eventType = validation.value.eventType;
+
+  const result = await query<AuditRow>(
+    `select a.id::text as id,
+            a.case_id,
+            a.actor_id,
+            a.event_type,
+            a.metadata,
+            a.created_at,
+            u.full_name as actor_name,
+            u.role as actor_role
+       from audit_logs a
+       left join cases c on c.id = a.case_id
+       left join users u on u.id = a.actor_id
+      where coalesce(c.facility_code, u.facility_code, a.metadata->>'facility_code') = $1
+        and ($2::text is null or a.event_type = $2)
+      order by a.id desc
+      limit $3`,
+    [actor.facility_code, eventType, AUDIT_EXPORT_MAX_ROWS + 1],
+  );
+
+  const truncated = result.rows.length > AUDIT_EXPORT_MAX_ROWS;
+  const rows = truncated ? result.rows.slice(0, AUDIT_EXPORT_MAX_ROWS) : result.rows;
+  return { events: rows.map(mapAuditRow), truncated };
+}
+
+function csvCell(value: unknown): string {
+  let text = value === null || value === undefined ? "" : String(value);
+  // Prefix spreadsheet formula triggers so exported cells are treated as text.
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+/** Serialize audit events to RFC 4180 CSV with formula-injection protection. */
+export function auditEventsToCsv(events: AuditEventView[]): string {
+  const header = [
+    "id",
+    "created_at",
+    "event_type",
+    "case_id",
+    "actor_id",
+    "actor_name",
+    "actor_role",
+    "metadata",
+  ];
+  const lines = [header.map(csvCell).join(",")];
+  for (const event of events) {
+    lines.push(
+      [
+        event.id,
+        event.created_at,
+        event.event_type,
+        event.case_id ?? "",
+        event.actor_id ?? "",
+        event.actor_name ?? "",
+        event.actor_role ?? "",
+        JSON.stringify(event.metadata ?? {}),
+      ]
+        .map(csvCell)
+        .join(","),
+    );
+  }
+  return `${lines.join("\r\n")}\r\n`;
 }
 
 /**
@@ -198,16 +287,7 @@ export async function listCaseAuditEvents(
 
   const hasMore = result.rows.length > limit;
   const pageRows = hasMore ? result.rows.slice(0, limit) : result.rows;
-  const events = pageRows.map((row) => ({
-    id: row.id,
-    case_id: row.case_id,
-    actor_id: row.actor_id,
-    actor_name: row.actor_name,
-    actor_role: row.actor_role,
-    event_type: row.event_type,
-    metadata: row.metadata ?? {},
-    created_at: new Date(row.created_at).toISOString(),
-  }));
+  const events = pageRows.map(mapAuditRow);
 
   return {
     events,

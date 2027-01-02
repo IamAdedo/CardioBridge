@@ -429,6 +429,14 @@ try {
       headers: { cookie: nonAdminCookie },
     });
     check("non-admin receives 403 from admin audit API", forbidden.status === 403, `status=${forbidden.status}`);
+    const forbiddenExport = await fetch(`${BASE}/api/admin/audit/export`, {
+      headers: { cookie: nonAdminCookie },
+    });
+    check(
+      "non-admin receives 403 from admin audit export API",
+      forbiddenExport.status === 403,
+      `status=${forbiddenExport.status}`,
+    );
 
     await logout();
     await page.goto(`${BASE}/login`, { waitUntil: "networkidle" });
@@ -466,6 +474,34 @@ try {
       "audit event metadata is visible in details",
       detailText.includes("sessions_revoked"),
       detailText,
+    );
+
+    const [exportDownload] = await Promise.all([
+      page.waitForEvent("download", { timeout: 15_000 }),
+      page.getByRole("button", { name: "Export CSV", exact: true }).click(),
+    ]);
+    const exportFilename = exportDownload.suggestedFilename();
+    const exportPath = await exportDownload.path();
+    const exportCsv = exportPath ? readFileSync(exportPath, "utf8") : "";
+    check(
+      "audit export button downloads filtered CSV",
+      /^cardiobridge-audit-PHC-LAG-001-\d{14}\.csv$/.test(exportFilename) &&
+        exportCsv.startsWith('"id","created_at","event_type"') &&
+        exportCsv.includes('"password_changed"'),
+      `filename=${exportFilename} len=${exportCsv.length}`,
+    );
+    await page.getByText(/Exported \d+ event/).waitFor({ timeout: 10_000 });
+    const exportAudit = await client.query(
+      "select metadata from audit_logs where actor_id = $1 and event_type = 'audit_exported' order by id desc limit 1",
+      [adminUserId],
+    );
+    check(
+      "audit export records an audit_exported event",
+      exportAudit.rows.length === 1 &&
+        exportAudit.rows[0].metadata.event_type === "password_changed" &&
+        Number(exportAudit.rows[0].metadata.row_count) > 0 &&
+        exportAudit.rows[0].metadata.truncated === false,
+      JSON.stringify(exportAudit.rows[0]?.metadata ?? null),
     );
     check("no unexpected browser errors after audit view", diagnostics.length === 0, diagnostics.join(" | "));
   }
