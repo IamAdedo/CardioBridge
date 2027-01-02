@@ -6,6 +6,10 @@ CardioBridge lets a facility clinician photograph or upload an ECG strip, **reda
 
 > Clinical decision support only. CardioBridge is not an autonomous diagnostic device and every automated result requires clinician sign-off.
 
+![CardioBridge clinician dashboard showing the case queue, triage tiers, quality status, and privacy boundary](docs/screenshots/home.png)
+
+*Clinician dashboard — de-identified case queue with quality status, triage tier, and sign-off state.*
+
 ---
 
 ## Core invariants (enforced in code and tests)
