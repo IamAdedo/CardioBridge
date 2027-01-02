@@ -18,7 +18,7 @@ Both perform the same work:
    - `STORAGE_BACKEND=filesystem`: unlink the encrypted file under `STORAGE_DIR`, refusing paths outside the storage root.
    - `STORAGE_BACKEND=postgres`: `db://cases/<id>.enc` — delete the `case_images` row in the same database transaction as the case.
 3. **Delete the case row** and let `handoff_links` cascade.
-4. **Append `case_purged`** to the immutable `audit_logs` table (`{ "reason": "retention_policy", "retention_days": 30 }`). The event is written only by the purge that actually deletes the case row, so concurrent/duplicate runs do not double-audit.
+4. **Append `case_purged`** to the immutable `audit_logs` table (`{ "reason": "retention_policy", "retention_days": 30, "facility_code": "..." }`). The event is written only by the purge that actually deletes the case row, so concurrent/duplicate runs do not double-audit. The recorded `facility_code` keeps the event visible in that facility's admin audit trail (`/admin/audit`) even after the case row is gone.
 5. **Delete housekeeping rows:** expired `sessions`, expired or consumed (`> 1 day`) `mfa_challenges`, and expired `rate_limit_buckets`.
 
 Never deleted: `audit_logs` and `override_events` (append-only by database trigger). Audit history intentionally survives case retention.

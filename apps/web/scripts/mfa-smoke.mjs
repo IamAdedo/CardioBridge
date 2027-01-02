@@ -34,6 +34,8 @@ if (!dbUrl) throw new Error("DATABASE_URL must be configured (env or root .env).
 const BASE = process.env.BROWSER_TEST_BASE_URL || "http://localhost:3000";
 const browserChannel = process.env.PLAYWRIGHT_CHANNEL || "chrome";
 const email = `mfa-e2e-${Date.now()}@cardiobridge.local`;
+const adminEmail = `audit-admin-e2e-${Date.now()}@cardiobridge.local`;
+const adminPassword = "mfa-live-pass-123";
 let password = "mfa-live-pass-123";
 const newPassword = "mfa-live-pass-456";
 const salt = randomBytes(16).toString("hex");
@@ -119,6 +121,13 @@ const inserted = await client.query(
   [email, passwordHash],
 );
 const userId = inserted.rows[0].id;
+const insertedAdmin = await client.query(
+  `insert into users (email, password_hash, full_name, role, facility_code, verified_at)
+   values ($1, $2, 'Audit Test Admin', 'admin', 'PHC-LAG-001', now())
+   returning id`,
+  [adminEmail, passwordHash],
+);
+const adminUserId = insertedAdmin.rows[0].id;
 
 const browser = await chromium.launch({
   ...(browserChannel === "bundled" ? {} : { channel: browserChannel }),
@@ -408,7 +417,60 @@ try {
   );
   check("no unexpected browser errors", diagnostics.length === 0, diagnostics.join(" | "));
 
-  console.log("\n[5] Shared Postgres rate-limit buckets");
+  console.log("\n[5] Admin audit trail");
+  {
+    const nonAdminLogin = await fetch(`${BASE}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email, password: newPassword }),
+    });
+    const nonAdminCookie = cookieFrom(nonAdminLogin);
+    const forbidden = await fetch(`${BASE}/api/admin/audit`, {
+      headers: { cookie: nonAdminCookie },
+    });
+    check("non-admin receives 403 from admin audit API", forbidden.status === 403, `status=${forbidden.status}`);
+
+    await logout();
+    await page.goto(`${BASE}/login`, { waitUntil: "networkidle" });
+    await page.locator("#email").fill(adminEmail);
+    await page.locator("#password").fill(adminPassword);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.waitForURL(`${BASE}/`, { timeout: 15_000 });
+    await page.goto(`${BASE}/admin/audit`, { waitUntil: "networkidle" });
+    await page.getByRole("heading", { name: "Audit trail", exact: true }).waitFor();
+    check(
+      "admin sidebar exposes Audit trail",
+      await page.getByRole("link", { name: "Audit trail", exact: true }).isVisible(),
+    );
+    await page.waitForFunction(
+      () => document.querySelectorAll('[data-testid="audit-row"]').length > 0,
+    );
+    const allRows = await page.locator('[data-testid="audit-row"]').count();
+    check("audit trail lists facility events", allRows > 0, `rows=${allRows}`);
+
+    await page.locator("#audit-event-filter").selectOption("password_changed");
+    await page.waitForFunction(() => {
+      const rows = Array.from(document.querySelectorAll('[data-testid="audit-row"]'));
+      return (
+        rows.length > 0 &&
+        rows.every((row) => row.getAttribute("data-event-type") === "password_changed")
+      );
+    });
+    const filteredRows = await page.locator('[data-testid="audit-row"]').count();
+    check("audit event filter narrows the trail", filteredRows > 0, `rows=${filteredRows}`);
+
+    const firstAudit = page.locator('[data-testid="audit-row"]').first();
+    await firstAudit.locator("summary").click();
+    const detailText = await firstAudit.locator("dl").innerText();
+    check(
+      "audit event metadata is visible in details",
+      detailText.includes("sessions_revoked"),
+      detailText,
+    );
+    check("no unexpected browser errors after audit view", diagnostics.length === 0, diagnostics.join(" | "));
+  }
+
+  console.log("\n[6] Shared Postgres rate-limit buckets");
   const suffix = `${Date.now()}-${randomBytes(3).toString("hex")}`;
   const rlEmail = `ratelimit-${suffix}@cardiobridge.local`;
   const rlIp = `203.0.113.${randomBytes(1)[0] || 1}`;
@@ -496,7 +558,7 @@ try {
       .query("delete from rate_limit_buckets where key = any($1::text[])", [rateLimitKeys])
       .catch(() => undefined);
   }
-  await client.query("delete from users where id = $1", [userId]).catch(() => undefined);
+  await client.query("delete from users where id = any($1::uuid[])", [[userId, adminUserId]]).catch(() => undefined);
   await client.end().catch(() => undefined);
 }
 

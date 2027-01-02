@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
 import {
   Building2,
+  FileText,
   FolderOpen,
   LayoutDashboard,
   LogOut,
@@ -22,6 +23,7 @@ const NAV_ITEMS = [
   { href: "/cases", label: "Cases", icon: FolderOpen, exact: false, adminOnly: false },
   { href: "/security", label: "Security", icon: ShieldCheck, exact: false, adminOnly: false },
   { href: "/admin/clinicians", label: "Clinicians", icon: Users, exact: false, adminOnly: true },
+  { href: "/admin/audit", label: "Audit trail", icon: FileText, exact: false, adminOnly: true },
 ];
 
 function initials(name: string): string {

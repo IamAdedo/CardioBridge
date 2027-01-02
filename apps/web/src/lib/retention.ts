@@ -16,6 +16,7 @@ export interface RetentionPurgeResult {
 
 interface ExpiredCaseRow {
   id: string;
+  facility_code: string;
   redacted_image_path: string;
 }
 
@@ -54,7 +55,7 @@ export async function runRetentionPurge(): Promise<RetentionPurgeResult> {
 
   try {
     const expired = await client.query<ExpiredCaseRow>(
-      `select id, redacted_image_path
+      `select id, facility_code, redacted_image_path
          from cases
         where purged_at is null
           and (expires_at <= now() or created_at <= now() - ($1::int * interval '1 day'))
@@ -100,7 +101,14 @@ export async function runRetentionPurge(): Promise<RetentionPurgeResult> {
           await client.query(
             `insert into audit_logs (case_id, actor_id, event_type, metadata)
              values ($1, null, 'case_purged', $2::jsonb)`,
-            [row.id, JSON.stringify({ reason: "retention_policy", retention_days: retentionDays })],
+            [
+              row.id,
+              JSON.stringify({
+                reason: "retention_policy",
+                retention_days: retentionDays,
+                facility_code: row.facility_code,
+              }),
+            ],
           );
           purgedCases += 1;
         }

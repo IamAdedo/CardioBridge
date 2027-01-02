@@ -41,7 +41,15 @@ describe("retention purge", () => {
     clientQueryMock.mockImplementation(async (sql: string) => {
       if (sql.startsWith("delete from cases")) return { rows: [{ id: caseId }], rowCount: 1 };
       if (sql.includes("from cases")) {
-        return { rows: [{ id: caseId, redacted_image_path: `db://cases/${caseId}.enc` }] };
+        return {
+          rows: [
+            {
+              id: caseId,
+              facility_code: "PHC-LAG-001",
+              redacted_image_path: `db://cases/${caseId}.enc`,
+            },
+          ],
+        };
       }
       if (sql.includes("delete from sessions")) return { rowCount: 2 };
       if (sql.includes("delete from mfa_challenges")) return { rowCount: 1 };
@@ -63,7 +71,14 @@ describe("retention purge", () => {
     ]);
     expect(clientQueryMock).toHaveBeenCalledWith(
       expect.stringContaining("insert into audit_logs"),
-      [caseId, JSON.stringify({ reason: "retention_policy", retention_days: 30 })],
+      [
+        caseId,
+        JSON.stringify({
+          reason: "retention_policy",
+          retention_days: 30,
+          facility_code: "PHC-LAG-001",
+        }),
+      ],
     );
     expect(releaseMock).toHaveBeenCalledTimes(1);
   });
