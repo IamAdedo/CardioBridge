@@ -146,7 +146,7 @@ try {
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
   }
   async function logout() {
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
     await page.waitForURL(`${BASE}/login`, { timeout: 15_000 });
   }
   async function gotoDashboardViaPassword() {
@@ -256,9 +256,51 @@ try {
     otherLogin.status === 200 && otherCookie.includes("cb_session="),
     `status=${otherLogin.status}`,
   );
+  const thirdLogin = await fetch(`${BASE}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const thirdCookie = cookieFrom(thirdLogin);
+  check(
+    "third session signs in before session management",
+    thirdLogin.status === 200 && thirdCookie.includes("cb_session="),
+    `status=${thirdLogin.status}`,
+  );
 
   await page.goto(`${BASE}/security`, { waitUntil: "networkidle" });
   await page.getByRole("heading", { name: "Password", exact: true }).waitFor();
+  await page.waitForFunction(
+    () => document.querySelectorAll('[data-testid="session-row"]').length === 3,
+  );
+  check(
+    "Security lists active sessions",
+    (await page.locator('[data-testid="session-row"]').count()) === 3,
+  );
+  check(
+    "Security flags exactly one current session",
+    (await page.locator('[data-testid="session-row"][data-current="true"]').count()) === 1,
+  );
+
+  await page
+    .locator('[data-testid="session-row"][data-current="false"]')
+    .first()
+    .getByRole("button", { name: "Sign out", exact: true })
+    .click();
+  await page.getByText("Session signed out.", { exact: true }).waitFor();
+  await page.waitForFunction(
+    () => document.querySelectorAll('[data-testid="session-row"]').length === 2,
+  );
+  const otherAfterSingle = await fetch(`${BASE}/api/me`, { headers: { cookie: otherCookie } });
+  const thirdAfterSingle = await fetch(`${BASE}/api/me`, { headers: { cookie: thirdCookie } });
+  const statusesAfterSingle = [otherAfterSingle.status, thirdAfterSingle.status].sort().join(",");
+  check(
+    "signing out one session revokes exactly that session",
+    statusesAfterSingle === "200,401",
+    `statuses=${statusesAfterSingle}`,
+  );
+  const remainingOtherCookie = otherAfterSingle.status === 200 ? otherCookie : thirdCookie;
+  const revokedOtherCookie = otherAfterSingle.status === 401 ? otherCookie : thirdCookie;
   await page.locator("#password-current").fill(password);
   await page.locator("#password-new").fill(newPassword);
   await page.locator("#password-confirm").fill("mismatch-password-123");
@@ -278,8 +320,13 @@ try {
   check("password can be changed from Security", true);
   password = newPassword;
 
-  const otherMe = await fetch(`${BASE}/api/me`, { headers: { cookie: otherCookie } });
-  check("other sessions are revoked after password change", otherMe.status === 401, `status=${otherMe.status}`);
+  const otherMe = await fetch(`${BASE}/api/me`, { headers: { cookie: remainingOtherCookie } });
+  const revokedMe = await fetch(`${BASE}/api/me`, { headers: { cookie: revokedOtherCookie } });
+  check(
+    "other sessions are revoked after password change",
+    otherMe.status === 401 && revokedMe.status === 401,
+    `statuses=${otherMe.status},${revokedMe.status}`,
+  );
   const sessionCount = await client.query(
     "select count(*)::int as count from sessions where user_id = $1",
     [userId],
@@ -302,6 +349,30 @@ try {
   await page.waitForURL(`${BASE}/`, { timeout: 15_000 });
   check("new password signs in through the UI", true);
 
+  const extraLogin = await fetch(`${BASE}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const extraCookie = cookieFrom(extraLogin);
+  await page.goto(`${BASE}/security`, { waitUntil: "networkidle" });
+  await page.waitForFunction(
+    () => document.querySelectorAll('[data-testid="session-row"]').length === 2,
+  );
+  await page.getByRole("button", { name: "Sign out other sessions", exact: true }).click();
+  await page.getByText("Signed out 1 other session.", { exact: true }).waitFor();
+  const extraMe = await fetch(`${BASE}/api/me`, { headers: { cookie: extraCookie } });
+  check("sign out other sessions revokes the other session", extraMe.status === 401, `status=${extraMe.status}`);
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForFunction(
+    () => document.querySelectorAll('[data-testid="session-row"]').length === 1,
+  );
+  check(
+    "current session remains signed in after signing out other sessions",
+    page.url().endsWith("/security") &&
+      (await page.getByRole("heading", { name: "Security", exact: true }).isVisible()),
+  );
+
   const audit = await client.query(
     "select distinct event_type from audit_logs where actor_id = $1 order by event_type",
     [userId],
@@ -318,6 +389,8 @@ try {
     "mfa_disabled",
     "password_change_failed",
     "password_changed",
+    "session_revoked",
+    "sessions_revoked",
   ]) {
     check(`audit event recorded: ${expected}`, events.has(expected));
   }

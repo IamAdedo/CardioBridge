@@ -29,6 +29,13 @@ interface SetupPayload {
   period_seconds: number;
 }
 
+interface UserSession {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  current: boolean;
+}
+
 interface ApiErrorShape {
   error?: { code?: string; message?: string };
 }
@@ -81,6 +88,27 @@ export function SecurityPanel() {
   const [passwordBusy, setPasswordBusy] = useState(false);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<UserSession[] | null>(null);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [sessionsNotice, setSessionsNotice] = useState<string | null>(null);
+  const [sessionBusy, setSessionBusy] = useState<string | null>(null);
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const response = await fetch("/api/auth/sessions", { cache: "no-store" });
+      const payload = (await response.json().catch(() => null)) as
+        | ({ sessions?: UserSession[] } & ApiErrorShape)
+        | null;
+      if (!response.ok || !payload || !Array.isArray(payload.sessions)) {
+        setSessionsError(errorMessage(payload, "Unable to load active sessions right now."));
+        return;
+      }
+      setSessions(payload.sessions);
+      setSessionsError(null);
+    } catch {
+      setSessionsError("Network error. Unable to load active sessions.");
+    }
+  }, []);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -104,7 +132,8 @@ export function SecurityPanel() {
 
   useEffect(() => {
     void loadStatus();
-  }, [loadStatus]);
+    void loadSessions();
+  }, [loadStatus, loadSessions]);
 
   async function copyText(value: string, key: string) {
     try {
@@ -155,10 +184,59 @@ export function SecurityPanel() {
           ? `Password updated. ${revoked} other session${revoked === 1 ? "" : "s"} signed out.`
           : "Password updated.",
       );
+      if (revoked > 0) await loadSessions();
     } catch {
       setPasswordError("Network error. Please try again.");
     } finally {
       setPasswordBusy(false);
+    }
+  }
+
+  async function signOutOtherSessions() {
+    if (sessionBusy) return;
+    setSessionsError(null);
+    setSessionsNotice(null);
+    setSessionBusy("others");
+    try {
+      const response = await fetch("/api/auth/sessions/revoke-others", { method: "POST" });
+      const payload = (await response.json().catch(() => null)) as ({ revoked?: number } & ApiErrorShape) | null;
+      if (!response.ok || !payload) {
+        setSessionsError(errorMessage(payload, "Unable to sign out other sessions."));
+        return;
+      }
+      const revoked = Number(payload.revoked ?? 0);
+      setSessionsNotice(
+        revoked > 0
+          ? `Signed out ${revoked} other session${revoked === 1 ? "" : "s"}.`
+          : "No other active sessions to sign out.",
+      );
+      await loadSessions();
+    } catch {
+      setSessionsError("Network error. Please try again.");
+    } finally {
+      setSessionBusy(null);
+    }
+  }
+
+  async function signOutSession(sessionId: string) {
+    if (sessionBusy) return;
+    setSessionsError(null);
+    setSessionsNotice(null);
+    setSessionBusy(sessionId);
+    try {
+      const response = await fetch(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+      const payload = (await response.json().catch(() => null)) as ({ revoked?: boolean } & ApiErrorShape) | null;
+      if (!response.ok || !payload) {
+        setSessionsError(errorMessage(payload, "Unable to sign out that session."));
+        await loadSessions();
+        return;
+      }
+      setSessionsNotice("Session signed out.");
+      await loadSessions();
+    } catch {
+      setSessionsError("Network error. Please try again.");
+    } finally {
+      setSessionBusy(null);
     }
   }
 
@@ -282,8 +360,9 @@ export function SecurityPanel() {
         <div className="text-[11px] font-bold uppercase tracking-[0.09em] text-teal-700">Account security</div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Security</h1>
         <p className="max-w-2xl text-sm leading-relaxed text-slate-600">
-          Manage your password and add a time-based one-time code from an authenticator app on top of it. Recovery codes
-          let you sign in if you lose access to the app. Security changes are recorded in the immutable audit trail.
+          Manage your password, review and revoke active sessions, and add a time-based one-time code from an
+          authenticator app on top of it. Recovery codes let you sign in if you lose access to the app. Security changes
+          are recorded in the immutable audit trail.
         </p>
       </header>
 
@@ -453,6 +532,116 @@ export function SecurityPanel() {
             <KeyRound className="h-4 w-4" aria-hidden="true" />
           </button>
         </form>
+      </section>
+
+      <section className="cb-card p-5 sm:p-6" aria-labelledby="sessions-heading">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-100 text-slate-500">
+              <ShieldCheck className="h-[18px] w-[18px]" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 id="sessions-heading" className="text-base font-bold text-slate-900">
+                Active sessions
+              </h2>
+              <p className="text-[12.5px] text-slate-500">
+                {sessions
+                  ? `${sessions.length} active session${sessions.length === 1 ? "" : "s"}`
+                  : "Devices currently signed in to your account."}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSessionsError(null);
+              void loadSessions();
+            }}
+            disabled={sessionBusy !== null}
+            className="cb-focus inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[12px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
+
+        <p className="mt-4 text-[13px] leading-relaxed text-slate-600">
+          Review where your account is signed in. Signing out a session revokes it immediately and the change is
+          recorded in the audit trail.
+        </p>
+
+        {sessionsNotice ? (
+          <div
+            role="status"
+            className="mt-4 rounded-xl border border-teal-200 bg-teal-50 px-4 py-3 text-[13px] font-medium text-teal-900"
+          >
+            {sessionsNotice}
+          </div>
+        ) : null}
+
+        {sessionsError ? (
+          <div
+            role="alert"
+            className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-[13px] font-medium text-red-800"
+          >
+            {sessionsError}
+          </div>
+        ) : null}
+
+        {sessions === null && !sessionsError ? (
+          <div className="mt-4 text-[13px] text-slate-500">Loading active sessions…</div>
+        ) : null}
+
+        {sessions && sessions.length > 0 ? (
+          <>
+            <ul className="mt-4 space-y-2.5">
+              {sessions.map((session) => (
+                <li
+                  key={session.id}
+                  data-testid="session-row"
+                  data-current={session.current ? "true" : "false"}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13px] font-semibold text-slate-800">
+                        {session.current ? "This device" : "Signed-in session"}
+                      </span>
+                      {session.current ? (
+                        <span className="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-teal-800">
+                          Current
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-0.5 text-[12px] text-slate-500">
+                      Signed in {formatDate(session.created_at)} · Expires {formatDate(session.expires_at)}
+                    </p>
+                  </div>
+                  {!session.current ? (
+                    <button
+                      type="button"
+                      onClick={() => void signOutSession(session.id)}
+                      disabled={sessionBusy !== null}
+                      className="cb-focus rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[12px] font-semibold text-slate-700 hover:border-slate-400 hover:bg-slate-100 disabled:opacity-50"
+                    >
+                      {sessionBusy === session.id ? "Signing out…" : "Sign out"}
+                    </button>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void signOutOtherSessions()}
+                disabled={sessionBusy !== null || sessions.filter((session) => !session.current).length === 0}
+                className="cb-focus inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-[13px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                {sessionBusy === "others" ? "Signing out…" : "Sign out other sessions"}
+              </button>
+            </div>
+          </>
+        ) : null}
       </section>
 
       {!status && !loadError ? (

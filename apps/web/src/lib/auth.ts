@@ -71,7 +71,9 @@ export async function getSessionUser(): Promise<SessionUser | null> {
       `select u.id, u.email, u.full_name, u.role, u.facility_code, u.verified_at, s.expires_at
          from sessions s
          join users u on u.id = s.user_id
-        where s.token_hash = $1 and s.expires_at > now()`,
+        where s.token_hash = $1
+          and s.expires_at > now()
+          and u.password_hash not like 'disabled$%'`,
       [hashToken(token)],
     );
     if (result.rows.length === 0) return null;
